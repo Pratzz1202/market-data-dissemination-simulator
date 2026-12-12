@@ -17,12 +17,22 @@ bool ValidateConfig(const mdd::InstrumentsConfig& config, std::string* error) {
     return false;
   }
 
+  if (config.reset_probability_ppm() > 1000000 || config.default_updates_per_sec() > 1000000000) {
+    if (error != nullptr) *error = "invalid reset probability or update rate";
+    return false;
+  }
+
   std::unordered_set<std::string> seen_ids;
   for (const auto& instrument : config.instruments()) {
     if (instrument.instrument_id().empty()) {
       if (error != nullptr) {
         *error = "instrument_id cannot be empty";
       }
+      return false;
+    }
+    if (instrument.instrument_id() == "__control__" || instrument.updates_per_sec() > 1000000000 ||
+        (instrument.levels_per_side() == 0 && instrument.publish_depth() > UINT32_MAX / 2)) {
+      if (error != nullptr) *error = "reserved instrument id or invalid rate/depth";
       return false;
     }
     if (!seen_ids.insert(instrument.instrument_id()).second) {

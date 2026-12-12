@@ -46,7 +46,7 @@ uncovers a level the snapshot never contained (sequence numbers would stay
 valid and no resync would fire). `requested_depth` on `Subscribe` is a
 client-side display preference only.
 
-Client action:
+Bids must be strictly descending and asks strictly ascending. Each level has a nonnegative price and a positive size. Only active subscriptions accept snapshots.
 
 - Replace local book with snapshot levels.
 - Set `last_seq = snapshot_seq`.
@@ -57,21 +57,23 @@ Client action:
 Client may apply incremental only when:
 
 - `prev_seq == last_seq`
-- `seq > last_seq`
+- `seq == last_seq + 1`
 
-After apply:
+Validate all deltas before applying any. Reject unknown sides, unknown operations, negative prices and nonpositive upsert sizes.
 
 - `last_seq = seq`
 
 If mismatch:
 
 - treat as gap/out-of-order/duplicate
-- request resync
+- request one resync per instrument and ignore deltas until the replacement snapshot arrives
 - do not apply incremental
 
 ## Unsubscribe Semantics
 
-After `Unsubscribed`, client:
+The client clears state on the local unsubscribe request. A delayed confirmation cannot erase a new subscription. The server rejects resync for inactive subscriptions.
+
+On unsubscribe the client
 
 - marks instrument unsubscribed
 - clears local book and sequence state

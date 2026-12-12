@@ -36,7 +36,7 @@ class ApplyEngine {
   void SetSubscribed(const std::string& instrument_id, uint32_t depth);
   void OnUnsubscribed(const std::string& instrument_id);
 
-  void OnSnapshot(const mdd::Snapshot& snapshot);
+  bool OnSnapshot(const mdd::Snapshot& snapshot);
   ApplyResult OnIncremental(const mdd::Incremental& incremental);
 
   bool BeginResync(const std::string& instrument_id);

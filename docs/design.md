@@ -45,7 +45,7 @@ representing exact state at `snapshot_seq`.
     without locking.
 - `ApplyEngine`
   - Applies snapshots/incrementals.
-  - Validates `prev_seq == last_seq` and `seq > last_seq`.
+  - Validates `prev_seq == last_seq` and `seq == last_seq + 1`.
   - Triggers resync on gaps, out-of-order, duplicates, or apply failures.
 
 ## Snapshot depth
@@ -76,7 +76,7 @@ snapshots either — it serves as the default for `levels_per_side`
 ## Correctness model
 
 - Snapshot replaces the local book and sets `last_seq = snapshot_seq`.
-- An incremental applies iff `prev_seq == last_seq` and `seq > last_seq`.
+- An incremental applies iff `prev_seq == last_seq` and `seq == last_seq + 1`.
 - Any mismatch forces a resync; the incremental is rejected.
 - Per-instrument sequence monotonicity is guaranteed by the per-instrument
   simulator lock and counter; cross-instrument ordering is not defined.

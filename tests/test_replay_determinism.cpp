@@ -91,6 +91,24 @@ bool SameSnapshotBookIgnoringMeta(const mdd::Snapshot& a, const mdd::Snapshot& b
   return true;
 }
 
+int TestVolatilityAffectsPricesWithoutCrossing() {
+  auto config = BuildRuntimeConfig();
+  mdd::server::Simulator baseline(config, 42);
+  config.instruments[0].volatility = 5000;
+  mdd::server::Simulator volatile_feed(config, 42);
+  bool different = false;
+  for (int i = 0; i < 1000; ++i) {
+    const auto a = baseline.GenerateIncremental("BTC-USD");
+    const auto b = volatile_feed.GenerateIncremental("BTC-USD");
+    if (a.updates(0).price() != b.updates(0).price()) different = true;
+    const auto top = volatile_feed.BuildSnapshot("BTC-USD", 1);
+    CHECK(top.bids_size() == 1 && top.asks_size() == 1);
+    CHECK(top.bids(0).price() > 0 && top.bids(0).price() < top.asks(0).price());
+  }
+  CHECK(different);
+  return 0;
+}
+
 int TestDeterministicSequenceWithSeed() {
   const auto config = BuildRuntimeConfig();
   mdd::server::Simulator sim_a(config, 777);
@@ -182,6 +200,7 @@ int TestRecordReplayFinalStateConsistency() {
     }
   }
 
+  CHECK(!reader.Failed());
   CHECK(has_seq);
   CHECK(last_seq == expected_snapshot.snapshot_seq());
 
@@ -202,9 +221,37 @@ int TestRecordReplayFinalStateConsistency() {
   return 0;
 }
 
+int TestCorruptRecords() {
+  const ScopedTempFile file("mdd_corrupt_" + mdd::common::ToString(mdd::common::NowNs()));
+  const std::vector<std::string> cases = {
+      std::string("\x01\x00", 2),              // partial header
+      std::string("\x04\x00\x00\x00\x01", 5),  // partial payload
+      std::string("\x01\x00\x00\x00\xff", 5),  // invalid protobuf
+      std::string("\xff\xff\xff\xff", 4),      // oversized length
+      std::string(4, '\0'),                    // missing event
+  };
+  for (const auto& bytes : cases) {
+    mdd::common::Recorder recorder;
+    CHECK(recorder.Open(file.path, nullptr));
+    mdd::Snapshot snapshot;
+    snapshot.set_instrument_id("X");
+    CHECK(recorder.RecordSnapshot(snapshot));
+    recorder.Close();
+    std::ofstream(file.path, std::ios::app | std::ios::binary) << bytes;
+    mdd::common::RecordReader reader;
+    CHECK(reader.Open(file.path, nullptr));
+    CHECK(reader.Next().has_value());
+    CHECK(!reader.Next().has_value());
+    CHECK(reader.Failed());
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main() {
+  if (TestVolatilityAffectsPricesWithoutCrossing() != 0) return 1;
+  if (TestCorruptRecords() != 0) return 1;
   if (TestDeterministicSequenceWithSeed() != 0) return 1;
   if (TestRecordReplayFinalStateConsistency() != 0) return 1;
 

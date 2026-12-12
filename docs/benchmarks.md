@@ -1,6 +1,6 @@
 # Benchmarks
 
-Benchmark scenarios, methodology, and measured results for MDD-Sim.
+These historical runs predate the change to midpoint-based quote generation. Use the commands below to measure the current build.
 
 ## Environment
 

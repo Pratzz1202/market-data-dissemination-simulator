@@ -48,6 +48,7 @@ bool ClientConnection::EnqueueReset(const std::string& instrument_id, const mdd:
   }
   auto& queue = queues_[instrument_id];
   queue.clear();
+  dirty_.erase(instrument_id);
   queue.push_back(msg);
   if (ready_set_.insert(instrument_id).second) {
     ready_.push_back(instrument_id);
@@ -255,7 +256,6 @@ void Publisher::PublishIncremental(const mdd::Incremental& incremental) {
         mdd::ServerMsg reset_msg;
         *reset_msg.mutable_snapshot() = reset_snapshot_cache.value();
         if (client->EnqueueReset(incremental.instrument_id(), reset_msg)) {
-          client->ClearDirty(incremental.instrument_id());
           common::GlobalMetrics().IncrementSnapshots();
         }
       }

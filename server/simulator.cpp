@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 #include "common/logging.h"
@@ -38,6 +39,12 @@ Simulator::Simulator(RuntimeConfig config, uint64_t seed) : config_(std::move(co
       throw std::runtime_error("duplicate instrument in config: " + cfg.instrument_id);
     }
     InstrumentState& state = it->second;
+    const auto levels = std::max<uint32_t>(cfg.levels_per_side, 4);
+    if (cfg.tick_size <= 0 || cfg.base_price <= 0 || !std::isfinite(cfg.volatility) ||
+        cfg.volatility < 0 || cfg.volatility > static_cast<double>(INT32_MAX) / 10 ||
+        cfg.tick_size > (std::numeric_limits<int64_t>::max() - cfg.base_price) / levels) {
+      throw std::invalid_argument("invalid simulator price range for " + cfg.instrument_id);
+    }
     state.config = cfg;
     state.mid_price = cfg.base_price;
     state.rng.seed(seed + static_cast<uint64_t>(i * 9973 + 1));
@@ -98,13 +105,13 @@ void Simulator::SeedInitialBook(InstrumentState* state) {
   const uint32_t levels = std::max<uint32_t>(state->config.levels_per_side, 4);
   for (uint32_t i = 0; i < levels; ++i) {
     const int64_t bid_price =
-        ClampPositive(state->config.base_price - static_cast<int64_t>((i + 1) * tick), tick);
-    const int64_t ask_price = state->config.base_price + static_cast<int64_t>((i + 1) * tick);
+        ClampPositive(state->config.base_price - (static_cast<int64_t>(i) + 1) * tick, tick);
+    const int64_t ask_price = state->config.base_price + (static_cast<int64_t>(i) + 1) * tick;
 
     BookUpdate bid{Side::kBid, UpdateType::kUpsert, bid_price,
-                   static_cast<int64_t>(500 + (levels - i) * 10)};
+                   500 + static_cast<int64_t>(levels - i) * 10};
     BookUpdate ask{Side::kAsk, UpdateType::kUpsert, ask_price,
-                   static_cast<int64_t>(500 + (levels - i) * 10)};
+                   500 + static_cast<int64_t>(levels - i) * 10};
     state->book.Apply(bid);
     state->book.Apply(ask);
   }
@@ -119,13 +126,16 @@ BookUpdate Simulator::GenerateBookUpdate(InstrumentState* state) {
   const bool is_bid = side_dist(state->rng) == 0;
   const Side side = is_bid ? Side::kBid : Side::kAsk;
 
-  // Small random walk around base with volatility-driven drift.
-  const int64_t drift_tick = drift_dist(state->rng);
-  if (std::abs(drift_tick) > 0) {
-    const int64_t drift_scale =
-        std::max<int64_t>(1, static_cast<int64_t>(state->config.volatility * 10));
-    state->mid_price += drift_tick * state->config.tick_size * drift_scale;
-    state->mid_price = ClampPositive(state->mid_price, state->config.tick_size * 100);
+  // Keep the reference price inside the representable range of the whole ladder.
+  const int64_t tick = state->config.tick_size;
+  const uint32_t max_level = std::max<uint32_t>(state->config.levels_per_side, 4);
+  const int64_t ceiling = std::numeric_limits<int64_t>::max() - tick * max_level;
+  const int64_t step = std::max<int64_t>(1, static_cast<int64_t>(state->config.volatility * 10));
+  const int64_t direction = drift_dist(state->rng);
+  if (direction > 0 && step <= (ceiling - state->mid_price) / tick) {
+    state->mid_price += step * tick;
+  } else if (direction < 0 && step <= (state->mid_price - 1) / tick) {
+    state->mid_price -= step * tick;
   }
 
   const bool can_remove = (side == Side::kBid && state->book.BidLevels() > 2) ||
@@ -138,25 +148,19 @@ BookUpdate Simulator::GenerateBookUpdate(InstrumentState* state) {
     return BookUpdate{side, UpdateType::kRemove, price, 0};
   }
 
-  const uint32_t max_level = std::max<uint32_t>(state->config.levels_per_side, 4);
-  std::uniform_int_distribution<uint32_t> level_dist(0, max_level - 1);
-  const int64_t level_offset = static_cast<int64_t>(level_dist(state->rng));
-
-  int64_t price = 0;
-  if (side == Side::kBid) {
-    const auto best_ask =
-        state->book.BestAsk().value_or(state->mid_price + state->config.tick_size * 2);
-    const int64_t max_bid = best_ask - state->config.tick_size;
-    price = max_bid - level_offset * state->config.tick_size;
-  } else {
-    const auto best_bid =
-        state->book.BestBid().value_or(state->mid_price - state->config.tick_size * 2);
-    const int64_t min_ask = best_bid + state->config.tick_size;
-    price = min_ask + level_offset * state->config.tick_size;
+  std::uniform_int_distribution<uint32_t> level_dist(1, max_level);
+  const int64_t offset = static_cast<int64_t>(level_dist(state->rng)) * tick;
+  int64_t price =
+      is_bid ? ClampPositive(state->mid_price - offset, tick) : state->mid_price + offset;
+  if (!config_.allow_crossed_books) {
+    // Anchor quotes to the moving reference, then cap at the opposite touch.
+    // Both sides retain at least one level throughout the simulation.
+    if (is_bid) {
+      price = std::min(price, state->book.BestAsk().value_or(price + tick) - tick);
+    } else {
+      price = std::max(price, state->book.BestBid().value_or(0) + tick);
+    }
   }
-
-  price = ClampPositive(price, state->config.tick_size);
-
   return BookUpdate{side, UpdateType::kUpsert, price, size_dist(state->rng)};
 }
 
@@ -173,27 +177,6 @@ mdd::Incremental Simulator::GenerateIncremental(const std::string& instrument_id
   std::string error;
   if (!state.book.Apply(update, &error)) {
     throw std::runtime_error("failed to apply simulated update: " + error);
-  }
-
-  if (!config_.allow_crossed_books && state.book.IsCrossed()) {
-    // Roll back the aggressive update and place a safe top-of-book level.
-    // The remove is an exact rollback only because the book was uncrossed
-    // before the upsert, so no level can pre-exist at the crossing price.
-    state.book.Apply(BookUpdate{update.side, UpdateType::kRemove, update.price, 0});
-    const int64_t tick = state.config.tick_size;
-    if (update.side == Side::kBid) {
-      const auto best_ask = state.book.BestAsk().value_or(state.mid_price + tick * 2);
-      const int64_t safe_bid = ClampPositive(best_ask - tick, tick);
-      state.book.Apply(
-          BookUpdate{Side::kBid, UpdateType::kUpsert, safe_bid, std::max<int64_t>(1, update.size)});
-      update.price = safe_bid;
-    } else {
-      const auto best_bid = state.book.BestBid().value_or(state.mid_price - tick * 2);
-      const int64_t safe_ask = ClampPositive(best_bid + tick, tick);
-      state.book.Apply(
-          BookUpdate{Side::kAsk, UpdateType::kUpsert, safe_ask, std::max<int64_t>(1, update.size)});
-      update.price = safe_ask;
-    }
   }
 
   const uint64_t prev_seq = state.seq;

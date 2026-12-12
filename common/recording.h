@@ -37,9 +37,11 @@ class RecordReader {
   void Close();
 
   std::optional<mdd::RecordedEvent> Next();
+  bool Failed() const { return failed_; }
 
  private:
   std::ifstream in_;
+  bool failed_ = false;
 };
 
 }  // namespace mdd::common

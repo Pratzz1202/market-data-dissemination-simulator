@@ -328,9 +328,31 @@ int TestClientBookMatchesServerBook() {
   return 0;
 }
 
+int TestResyncWithoutSubscription() {
+  InProcessServerHarness harness(BuildConfig(100), 42, {});
+  auto stub = mdd::MarketDataService::NewStub(harness.Channel());
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+  auto stream = stub->Stream(&context);
+  mdd::ClientMsg request;
+  request.mutable_resync_request()->set_instrument_id("BTC-USD");
+  CHECK(stream->Write(request));
+  CHECK(stream->WritesDone());
+  mdd::ServerMsg reply;
+  bool refused = false;
+  while (stream->Read(&reply)) {
+    CHECK(!reply.has_snapshot());
+    if (reply.has_error() && reply.error().code() == "NOT_SUBSCRIBED") refused = true;
+  }
+  CHECK(stream->Finish().ok());
+  CHECK(refused);
+  return 0;
+}
+
 }  // namespace
 
 int main() {
+  if (TestResyncWithoutSubscription() != 0) return 1;
   std::ofstream null_log("/dev/null");
   mdd::common::Logger::Instance().SetOutput(&null_log);
 

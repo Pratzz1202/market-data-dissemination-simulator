@@ -1,5 +1,7 @@
 #include "client/apply_engine.h"
 
+#include "common/feed_validation.h"
+
 namespace mdd::client {
 
 void ApplyEngine::SetSubscribed(const std::string& instrument_id, uint32_t depth) {
@@ -22,10 +24,12 @@ void ApplyEngine::OnUnsubscribed(const std::string& instrument_id) {
   it->second.book.Clear();
 }
 
-void ApplyEngine::OnSnapshot(const mdd::Snapshot& snapshot) {
+bool ApplyEngine::OnSnapshot(const mdd::Snapshot& snapshot) {
   std::lock_guard<std::mutex> lock(mu_);
-  auto& state = states_[snapshot.instrument_id()];
-  state.subscribed = true;
+  auto it = states_.find(snapshot.instrument_id());
+  if (it == states_.end() || !it->second.subscribed || !common::ValidSnapshot(snapshot))
+    return false;
+  auto& state = it->second;
   state.has_seq = true;
   state.resync_inflight = false;
   state.last_seq = snapshot.snapshot_seq();
@@ -33,6 +37,7 @@ void ApplyEngine::OnSnapshot(const mdd::Snapshot& snapshot) {
     state.depth = static_cast<uint32_t>(std::max(snapshot.bids_size(), snapshot.asks_size()));
   }
   state.book.ApplySnapshot(snapshot);
+  return true;
 }
 
 ApplyResult ApplyEngine::OnIncremental(const mdd::Incremental& incremental) {
@@ -48,6 +53,11 @@ ApplyResult ApplyEngine::OnIncremental(const mdd::Incremental& incremental) {
 
   auto& state = it->second;
 
+  if (state.resync_inflight) {
+    result.reason = "RESYNC_PENDING";
+    return result;
+  }
+
   if (!state.has_seq) {
     result.decision = ApplyDecision::kNeedResync;
     result.reason = "MISSING_SNAPSHOT";
@@ -62,7 +72,7 @@ ApplyResult ApplyEngine::OnIncremental(const mdd::Incremental& incremental) {
     return result;
   }
 
-  if (incremental.prev_seq() != state.last_seq) {
+  if (!common::Follows(incremental, state.last_seq)) {
     result.decision = ApplyDecision::kNeedResync;
     result.reason = "GAP";
     result.expected_prev = state.last_seq;
@@ -92,7 +102,7 @@ bool ApplyEngine::BeginResync(const std::string& instrument_id) {
   if (it == states_.end()) {
     return false;
   }
-  if (it->second.resync_inflight) {
+  if (!it->second.subscribed || it->second.resync_inflight) {
     return false;
   }
   it->second.resync_inflight = true;

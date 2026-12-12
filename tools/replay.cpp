@@ -4,6 +4,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/feed_validation.h"
 #include "common/recording.h"
 #include "server/order_book.h"
 
@@ -89,7 +90,15 @@ int main(int argc, char** argv) {
 
     if (event.has_snapshot()) {
       const auto& snapshot = event.snapshot();
+      if (!mdd::common::ValidSnapshot(snapshot)) {
+        ++total_apply_errors;
+        continue;
+      }
       auto& state = states[snapshot.instrument_id()];
+      if (state.has_seq && snapshot.snapshot_seq() != state.last_seq) {
+        ++state.gaps;
+        ++total_gaps;
+      }
 
       std::vector<mdd::server::Level> bids;
       bids.reserve(snapshot.bids_size());
@@ -115,11 +124,15 @@ int main(int argc, char** argv) {
       const auto& incremental = event.incremental();
       auto& state = states[incremental.instrument_id()];
 
-      if (!state.has_seq || incremental.prev_seq() != state.last_seq) {
+      if (!state.has_seq || !mdd::common::Follows(incremental, state.last_seq)) {
         state.gaps++;
         total_gaps++;
       }
 
+      if (!mdd::common::ValidUpdates(incremental)) {
+        ++total_apply_errors;
+        continue;
+      }
       std::vector<mdd::server::BookUpdate> updates;
       updates.reserve(incremental.updates_size());
       for (const auto& delta : incremental.updates()) {
@@ -137,6 +150,12 @@ int main(int argc, char** argv) {
       state.incrementals++;
       total_incrementals++;
     }
+  }
+
+  if (reader.Failed() || total_events == 0) {
+    std::cerr << "error: empty, corrupt or truncated recording after " << total_events
+              << " complete events\n";
+    return 2;
   }
 
   // Final-state integrity: every replayed book must contain only positive

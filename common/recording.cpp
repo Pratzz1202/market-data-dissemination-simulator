@@ -124,6 +124,7 @@ bool Recorder::WriteRecord(const mdd::RecordedEvent& event) {
 }
 
 bool RecordReader::Open(const std::string& path, std::string* error) {
+  failed_ = false;
   in_.open(path, std::ios::binary);
   if (!in_.is_open()) {
     if (error != nullptr) {
@@ -141,12 +142,16 @@ void RecordReader::Close() {
 }
 
 std::optional<mdd::RecordedEvent> RecordReader::Next() {
-  if (!in_.is_open()) {
+  if (!in_.is_open() || failed_) {
     return std::nullopt;
   }
 
   mdd::RecordedEvent event;
-  if (!ReadSizedMessage(&in_, &event)) {
+  if (in_.peek() == std::char_traits<char>::eof() && in_.eof() && !in_.bad()) {
+    return std::nullopt;
+  }
+  if (!ReadSizedMessage(&in_, &event) || (!event.has_snapshot() && !event.has_incremental())) {
+    failed_ = true;
     return std::nullopt;
   }
   return event;

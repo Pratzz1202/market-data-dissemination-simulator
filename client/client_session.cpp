@@ -59,6 +59,7 @@ void ClientSession::Subscribe(const std::string& instrument_id, uint32_t depth,
     if (subscription_id == 0) {
       subscription_id = subscription_counter_++;
     }
+    apply_engine_.SetSubscribed(instrument_id, depth);
     desired_subscriptions_[instrument_id] = DesiredSubscription{depth, subscription_id};
 
     mdd::ClientMsg msg;
@@ -75,8 +76,6 @@ void ClientSession::Subscribe(const std::string& instrument_id, uint32_t depth,
     }
   }
 
-  apply_engine_.SetSubscribed(instrument_id, depth);
-
   if (options_.verbose) {
     common::Logger::Instance().Log("subscribe_queued",
                                    {{"instrument_id", instrument_id},
@@ -88,6 +87,7 @@ void ClientSession::Subscribe(const std::string& instrument_id, uint32_t depth,
 void ClientSession::Unsubscribe(const std::string& instrument_id) {
   std::lock_guard<std::mutex> lock(desired_mu_);
   desired_subscriptions_.erase(instrument_id);
+  apply_engine_.OnUnsubscribed(instrument_id);
 
   mdd::ClientMsg msg;
   msg.mutable_unsubscribe()->set_instrument_id(instrument_id);
@@ -164,6 +164,7 @@ void ClientSession::Run() {
     grpc::ClientContext context;
     {
       std::lock_guard<std::mutex> lock(stream_ctx_mu_);
+      if (stop_.load()) break;
       active_context_ = &context;
     }
     auto stream = stub_->Stream(&context);
@@ -213,7 +214,10 @@ void ClientSession::Run() {
       HandleServerMessage(incoming);
     }
 
-    stream_active.store(false);
+    {
+      std::lock_guard<std::mutex> lock(queue_mu_);
+      stream_active.store(false);
+    }
     stream_connected_.store(false);
     queue_cv_.notify_all();
     if (writer_thread.joinable()) {
@@ -316,7 +320,12 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
       break;
     }
     case mdd::ServerMsg::kSnapshot: {
-      apply_engine_.OnSnapshot(msg.snapshot());
+      if (!apply_engine_.OnSnapshot(msg.snapshot())) {
+        const auto& id = msg.snapshot().instrument_id();
+        apply_engine_.EndResync(id);
+        RequestResync(id, "INVALID_SNAPSHOT", 0);
+        break;
+      }
       if (msg.snapshot().server_timestamp_ns() > 0 && callbacks_.on_snapshot_latency_ns) {
         callbacks_.on_snapshot_latency_ns(common::NowNs() - msg.snapshot().server_timestamp_ns());
       }
@@ -367,7 +376,8 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
       break;
     }
     case mdd::ServerMsg::kUnsubscribed: {
-      apply_engine_.OnUnsubscribed(msg.unsubscribed().instrument_id());
+      // Unsubscribe clears local state immediately. A late acknowledgement
+      // must not clear a newer subscription to the same instrument.
       if (options_.verbose) {
         common::Logger::Instance().Log("unsubscribed_received",
                                        {{"instrument_id", msg.unsubscribed().instrument_id()},

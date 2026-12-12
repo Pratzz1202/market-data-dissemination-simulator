@@ -44,6 +44,14 @@ int TestValidation() {
   negative_vol.mutable_instruments(0)->set_volatility(-0.5);
   CHECK(!mdd::common::ValidateConfig(negative_vol, &error));
 
+  auto reserved = ValidConfig();
+  reserved.mutable_instruments(0)->set_instrument_id("__control__");
+  CHECK(!mdd::common::ValidateConfig(reserved, &error));
+
+  auto invalid_rate = ValidConfig();
+  invalid_rate.mutable_instruments(0)->set_updates_per_sec(1000000001);
+  CHECK(!mdd::common::ValidateConfig(invalid_rate, &error));
+
   auto duplicate = ValidConfig();
   *duplicate.add_instruments() = duplicate.instruments(0);
   CHECK(!mdd::common::ValidateConfig(duplicate, &error));

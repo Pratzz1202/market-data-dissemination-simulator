@@ -1,5 +1,9 @@
 #include "client/order_book_view.h"
 
+#include <algorithm>
+
+#include "common/feed_validation.h"
+
 namespace mdd::client {
 
 void OrderBookView::Clear() {
@@ -25,57 +29,34 @@ void OrderBookView::ApplySnapshot(const mdd::Snapshot& snapshot) {
 }
 
 bool OrderBookView::ApplyIncremental(const mdd::Incremental& incremental, std::string* error) {
-  auto fail = [error](const std::string& msg) {
-    if (error != nullptr) {
-      *error = msg;
-    }
+  if (!common::ValidUpdates(incremental)) {
+    if (error != nullptr) *error = "invalid level delta";
     return false;
-  };
-
-  for (const auto& update : incremental.updates()) {
-    if (update.side() == mdd::SIDE_BID) {
-      switch (update.op()) {
-        case mdd::DELTA_OP_UPSERT:
-          if (update.size() <= 0) {
-            return fail("upsert update has non-positive size");
-          }
-          bids_[update.price()] = update.size();
-          break;
-        case mdd::DELTA_OP_REMOVE:
-          bids_.erase(update.price());
-          break;
-        case mdd::DELTA_OP_CLEAR:
-          bids_.clear();
-          break;
-        default:
-          return fail("unknown delta op");
-      }
-    } else {
-      switch (update.op()) {
-        case mdd::DELTA_OP_UPSERT:
-          if (update.size() <= 0) {
-            return fail("upsert update has non-positive size");
-          }
-          asks_[update.price()] = update.size();
-          break;
-        case mdd::DELTA_OP_REMOVE:
-          asks_.erase(update.price());
-          break;
-        case mdd::DELTA_OP_CLEAR:
-          asks_.clear();
-          break;
-        default:
-          return fail("unknown delta op");
-      }
-    }
   }
 
+  for (const auto& update : incremental.updates()) {
+    auto apply = [&](auto& levels) {
+      if (update.op() == mdd::DELTA_OP_UPSERT) {
+        levels[update.price()] = update.size();
+      } else if (update.op() == mdd::DELTA_OP_REMOVE) {
+        levels.erase(update.price());
+      } else {
+        levels.clear();
+      }
+    };
+    if (update.side() == mdd::SIDE_BID) {
+      apply(bids_);
+    } else {
+      apply(asks_);
+    }
+  }
   return true;
 }
 
 std::vector<PriceSize> OrderBookView::TopBids(size_t depth) const {
   std::vector<PriceSize> out;
-  out.reserve(depth);
+  if (depth == 0) return out;
+  out.reserve(std::min(depth, bids_.size()));
   size_t count = 0;
   for (const auto& [price, size] : bids_) {
     out.push_back(PriceSize{price, size});
@@ -86,7 +67,8 @@ std::vector<PriceSize> OrderBookView::TopBids(size_t depth) const {
 
 std::vector<PriceSize> OrderBookView::TopAsks(size_t depth) const {
   std::vector<PriceSize> out;
-  out.reserve(depth);
+  if (depth == 0) return out;
+  out.reserve(std::min(depth, asks_.size()));
   size_t count = 0;
   for (const auto& [price, size] : asks_) {
     out.push_back(PriceSize{price, size});

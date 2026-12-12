@@ -72,9 +72,42 @@ int TestDuplicateDetection() {
   return 0;
 }
 
+int TestAtomicRecovery() {
+  using mdd::client::ApplyDecision;
+  mdd::client::ApplyEngine engine;
+  engine.SetSubscribed("X", 10);
+  CHECK(engine.OnSnapshot(BuildSnapshot("X", 10)));
+  auto invalid = BuildIncremental("X", 10, 11);
+  auto* delta = invalid.add_updates();
+  delta->set_side(mdd::SIDE_UNSPECIFIED);
+  delta->set_op(mdd::DELTA_OP_CLEAR);
+  CHECK(engine.OnIncremental(invalid).decision == ApplyDecision::kNeedResync);
+  const auto state = engine.GetState("X");
+  CHECK(state.has_value() && state->last_seq == 10);
+  CHECK(state->book.TopBids(10).size() == 1);
+  CHECK(state->book.TopAsks(10).size() == 1);
+  CHECK(state->book.TopBids(0).empty());
+  CHECK(engine.OnIncremental(BuildIncremental("X", 10, 12)).decision == ApplyDecision::kNeedResync);
+  CHECK(engine.BeginResync("X"));
+  CHECK(!engine.BeginResync("X"));
+  CHECK(engine.OnIncremental(BuildIncremental("X", 10, 11)).decision == ApplyDecision::kIgnored);
+  auto bad_snapshot = BuildSnapshot("X", 12);
+  bad_snapshot.mutable_bids(0)->set_size(-1);
+  CHECK(!engine.OnSnapshot(bad_snapshot));
+  CHECK(engine.GetState("X")->last_seq == 10);
+  CHECK(engine.OnSnapshot(BuildSnapshot("X", 12)));
+  CHECK(engine.OnIncremental(BuildIncremental("X", 12, 13)).decision == ApplyDecision::kApplied);
+  engine.OnUnsubscribed("X");
+  CHECK(!engine.OnSnapshot(BuildSnapshot("X", 14)));
+  CHECK(!engine.BeginResync("X"));
+  CHECK(!engine.GetState("X")->subscribed);
+  return 0;
+}
+
 }  // namespace
 
 int main() {
+  if (TestAtomicRecovery() != 0) return 1;
   if (TestHappyPath() != 0) return 1;
   if (TestGapDetection() != 0) return 1;
   if (TestDuplicateDetection() != 0) return 1;

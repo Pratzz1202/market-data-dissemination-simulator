@@ -1,5 +1,7 @@
 #include "server/order_book.h"
 
+#include <algorithm>
+
 namespace mdd::server {
 
 bool OrderBook::Apply(const BookUpdate& update, std::string* error) {
@@ -78,7 +80,8 @@ void OrderBook::Replace(const std::vector<Level>& bids, const std::vector<Level>
 
 std::vector<Level> OrderBook::TopBids(size_t depth) const {
   std::vector<Level> levels;
-  levels.reserve(depth);
+  if (depth == 0) return levels;
+  levels.reserve(std::min(depth, bids_.size()));
   size_t count = 0;
   for (const auto& [price, size] : bids_) {
     levels.push_back(Level{price, size});
@@ -91,7 +94,8 @@ std::vector<Level> OrderBook::TopBids(size_t depth) const {
 
 std::vector<Level> OrderBook::TopAsks(size_t depth) const {
   std::vector<Level> levels;
-  levels.reserve(depth);
+  if (depth == 0) return levels;
+  levels.reserve(std::min(depth, asks_.size()));
   size_t count = 0;
   for (const auto& [price, size] : asks_) {
     levels.push_back(Level{price, size});

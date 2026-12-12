@@ -49,7 +49,7 @@ class Simulator {
   };
 
   static int64_t ClampPositive(int64_t value, int64_t fallback);
-  static BookUpdate GenerateBookUpdate(InstrumentState* state);
+  BookUpdate GenerateBookUpdate(InstrumentState* state);
   static void SeedInitialBook(InstrumentState* state);
 
   const InstrumentState* FindState(const std::string& instrument_id) const;

@@ -170,6 +170,12 @@ void MarketDataServiceImpl::HandleSubscribe(const std::string& client_id,
 void MarketDataServiceImpl::HandleUnsubscribe(const std::string& client_id,
                                               const mdd::Unsubscribe& unsubscribe) {
   const std::string& instrument_id = unsubscribe.instrument_id();
+  if (!simulator_.HasInstrument(instrument_id)) {
+    publisher_.SendErrorToClient(client_id, instrument_id, "UNKNOWN_INSTRUMENT",
+                                 "instrument does not exist");
+    return;
+  }
+  std::lock_guard<std::mutex> publish_lock(publish_mu_.at(instrument_id));
   if (!subscriptions_.Unsubscribe(client_id, instrument_id)) {
     publisher_.SendErrorToClient(client_id, instrument_id, "NOT_SUBSCRIBED",
                                  "cannot unsubscribe a non-subscribed instrument");
@@ -194,6 +200,11 @@ void MarketDataServiceImpl::HandleResync(const std::string& client_id,
 
   std::lock_guard<std::mutex> publish_lock(publish_mu_.at(instrument_id));
 
+  if (!subscriptions_.IsSubscribed(client_id, instrument_id)) {
+    publisher_.SendErrorToClient(client_id, instrument_id, "NOT_SUBSCRIBED",
+                                 "resync requires an active subscription");
+    return;
+  }
   const auto snapshot =
       simulator_.BuildSnapshot(instrument_id, 0, true, "CLIENT_RESYNC:" + resync_request.reason());
 

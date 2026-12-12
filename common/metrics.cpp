@@ -60,10 +60,11 @@ MetricsSnapshot MetricsRegistry::Snapshot() const {
 std::string MetricsRegistry::ToPrometheusText() const {
   const auto s = Snapshot();
 
-  ClientLagProvider provider;
+  std::vector<std::pair<std::string, uint64_t>> lags;
   {
     std::lock_guard<std::mutex> lock(provider_mu_);
-    provider = client_lag_provider_;
+    // Detaching a provider must wait for scrapes that still use its owner.
+    if (client_lag_provider_) lags = client_lag_provider_();
   }
 
   std::ostringstream oss;
@@ -93,10 +94,8 @@ std::string MetricsRegistry::ToPrometheusText() const {
   oss << "mdd_drops_total " << s.total_drops << "\n";
   oss << "# HELP mdd_client_lag Pending queued messages per client.\n";
   oss << "# TYPE mdd_client_lag gauge\n";
-  if (provider) {
-    for (const auto& [client_id, lag] : provider()) {
-      oss << "mdd_client_lag{client_id=\"" << client_id << "\"} " << lag << "\n";
-    }
+  for (const auto& [client_id, lag] : lags) {
+    oss << "mdd_client_lag{client_id=\"" << client_id << "\"} " << lag << "\n";
   }
   return oss.str();
 }
