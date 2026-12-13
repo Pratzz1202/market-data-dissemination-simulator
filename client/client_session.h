@@ -24,6 +24,7 @@ struct ClientSessionOptions {
   uint32_t reconnect_delay_ms = 1000;
   uint32_t max_inflight = 0;
   uint32_t read_timeout_ms = 0;  // opt in to stream-wide idle detection
+  uint32_t max_invalid_snapshot_retries = 3;
   uint32_t schema_version = 1;
   std::string client_build_id = "mdd_client_1.0";
   std::shared_ptr<grpc::Channel> channel_override;
@@ -67,9 +68,11 @@ class ClientSession {
     uint32_t depth = 0;
     uint64_t subscription_id = 0;
     uint64_t generation = 0;
+    uint32_t invalid_snapshot_retries = 0;
   };
 
   void Run();
+  bool WaitForReconnectDelay();
   void Enqueue(const mdd::ClientMsg& msg);
   bool WriteInitialHandshake(grpc::ClientReaderWriter<mdd::ClientMsg, mdd::ServerMsg>* stream);
   bool WriteCurrentSubscriptions(grpc::ClientReaderWriter<mdd::ClientMsg, mdd::ServerMsg>* stream);
@@ -90,6 +93,8 @@ class ClientSession {
   std::atomic<bool> stop_{false};
   std::atomic<bool> started_{false};
   std::atomic<bool> stream_connected_{false};
+  std::mutex stop_mu_;
+  std::condition_variable stop_cv_;
   std::thread run_thread_;
 
   mutable std::mutex queue_mu_;

@@ -23,6 +23,7 @@ void HandleSignal(int /*signal*/) { g_stop.store(true); }
 // Note: "= {}" rather than "{}" — clang-format 18 (Ubuntu CI) and 21 (macOS)
 // disagree on brace-init spacing after an elaborated type specifier.
 void InstallSignalHandlers() {
+  std::signal(SIGPIPE, SIG_IGN);
   struct sigaction action = {};
   action.sa_handler = HandleSignal;
   sigemptyset(&action.sa_mask);
@@ -246,6 +247,18 @@ int main(int argc, char** argv) {
                     << " subscribed=" << (state->subscribed ? "true" : "false")
                     << " has_seq=" << (state->has_seq ? "true" : "false")
                     << " last_seq=" << state->last_seq << "\n";
+          const uint32_t display_depth = state->depth > 0 ? state->depth : options.depth;
+          const auto bids = state->book.TopBids(display_depth);
+          const auto asks = state->book.TopAsks(display_depth);
+          std::cout << "  asks (" << asks.size() << "):";
+          for (auto it = asks.rbegin(); it != asks.rend(); ++it) {
+            std::cout << " " << it->price << "x" << it->size;
+          }
+          std::cout << "\n  bids (" << bids.size() << "):";
+          for (const auto& level : bids) {
+            std::cout << " " << level.price << "x" << level.size;
+          }
+          std::cout << "\n";
         } else if (cmd == "help") {
           PrintInteractiveHelp();
         } else if (cmd == "quit") {

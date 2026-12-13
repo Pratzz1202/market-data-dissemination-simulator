@@ -9,6 +9,12 @@
 namespace mdd::client {
 
 namespace {
+uint64_t SteadyNowNs() {
+  const auto now =
+      std::chrono::time_point_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now());
+  return static_cast<uint64_t>(now.time_since_epoch().count());
+}
+
 // Separate from the gRPC writer so a blocked Write cannot prevent cancellation.
 // The monitor borrows the RPC context only until its thread has joined.
 class StreamWatch {
@@ -86,7 +92,11 @@ void ClientSession::Stop() {
   if (!started_.exchange(false)) {
     return;
   }
-  stop_.store(true);
+  {
+    std::lock_guard<std::mutex> lock(stop_mu_);
+    stop_.store(true);
+  }
+  stop_cv_.notify_all();
   stream_connected_.store(false);
   {
     std::lock_guard<std::mutex> lock(stream_ctx_mu_);
@@ -157,13 +167,22 @@ void ClientSession::Ping() {
     return;
   }
   mdd::ClientMsg msg;
-  msg.mutable_ping()->set_client_timestamp_ns(common::NowNs());
+  msg.mutable_ping()->set_client_timestamp_ns(SteadyNowNs());
   Enqueue(msg);
 }
 
 std::optional<InstrumentState> ClientSession::GetInstrumentState(
     const std::string& instrument_id) const {
   return apply_engine_.GetState(instrument_id);
+}
+
+bool ClientSession::WaitForReconnectDelay() {
+  if (options_.reconnect_delay_ms == 0) {
+    return !stop_.load();
+  }
+  std::unique_lock<std::mutex> lock(stop_mu_);
+  return !stop_cv_.wait_for(lock, std::chrono::milliseconds(options_.reconnect_delay_ms),
+                            [&] { return stop_.load(); });
 }
 
 void ClientSession::Enqueue(const mdd::ClientMsg& msg) {
@@ -200,6 +219,9 @@ bool ClientSession::WriteCurrentSubscriptions(
   std::unordered_map<std::string, DesiredSubscription> copy;
   {
     std::lock_guard<std::mutex> lock(desired_mu_);
+    for (auto& [_, sub] : desired_subscriptions_) {
+      sub.invalid_snapshot_retries = 0;
+    }
     copy = desired_subscriptions_;
     stream_connected_.store(true);
   }
@@ -235,7 +257,9 @@ void ClientSession::Run() {
         std::lock_guard<std::mutex> lock(stream_ctx_mu_);
         active_context_ = nullptr;
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(options_.reconnect_delay_ms));
+      if (!options_.auto_reconnect || !WaitForReconnectDelay()) {
+        break;
+      }
       continue;
     }
 
@@ -257,7 +281,7 @@ void ClientSession::Run() {
       if (stop_.load() || !options_.auto_reconnect) {
         break;
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(options_.reconnect_delay_ms));
+      WaitForReconnectDelay();
       continue;
     }
 
@@ -335,7 +359,7 @@ void ClientSession::Run() {
       break;
     }
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(options_.reconnect_delay_ms));
+    WaitForReconnectDelay();
   }
 }
 
@@ -427,9 +451,34 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
       const auto& id = msg.snapshot().instrument_id();
       if (!current(id)) return;
       const bool applied = apply_engine_.OnSnapshot(msg.snapshot());
-      lock.unlock();
-      if (!applied) {
-        RequestResync(id, "INVALID_SNAPSHOT", 0, msg.generation(), true);
+      auto sub_it = desired_subscriptions_.find(id);
+      if (applied) {
+        if (sub_it != desired_subscriptions_.end()) {
+          sub_it->second.invalid_snapshot_retries = 0;
+        }
+        lock.unlock();
+      } else {
+        const uint32_t retries =
+            sub_it != desired_subscriptions_.end() ? ++sub_it->second.invalid_snapshot_retries : 1;
+        const auto state = apply_engine_.GetState(id);
+        const uint64_t last_seq = state.has_value() && state->has_seq ? state->last_seq : 0;
+        lock.unlock();
+        if (retries <= options_.max_invalid_snapshot_retries) {
+          RequestResync(id, "INVALID_SNAPSHOT", last_seq, msg.generation(), true);
+        } else {
+          if (options_.verbose) {
+            common::Logger::Instance().Log(
+                "invalid_snapshot_limit",
+                {{"instrument_id", id}, {"retries", common::ToString(retries)}});
+          }
+          if (callbacks_.on_error) {
+            callbacks_.on_error("INVALID_SNAPSHOT_LIMIT");
+          }
+          std::lock_guard<std::mutex> ctx_lock(stream_ctx_mu_);
+          if (active_context_ != nullptr) {
+            active_context_->TryCancel();
+          }
+        }
         break;
       }
       if (msg.snapshot().server_timestamp_ns() > 0 && callbacks_.on_snapshot_latency_ns) {
@@ -510,8 +559,9 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
       break;
     }
     case mdd::ServerMsg::kPong: {
-      const uint64_t now = common::NowNs();
-      const uint64_t rtt = now - msg.pong().client_timestamp_ns();
+      const uint64_t now = SteadyNowNs();
+      const uint64_t sent = msg.pong().client_timestamp_ns();
+      const uint64_t rtt = now >= sent ? now - sent : 0;
       if (options_.verbose) {
         common::Logger::Instance().Log(
             "pong_received",
