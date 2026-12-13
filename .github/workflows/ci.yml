@@ -50,6 +50,13 @@ jobs:
           grep -E '^client_counters delivered=0 resyncs=[1-9][0-9]* errors=0 ' blackout.txt
           grep -E '^fanout generated=[1-9][0-9]* complete=0 partial=0 unseen=[1-9]' blackout.txt
 
+      - name: TCP loopback smoke
+        run: |
+          ./build/mdd_loadtest --inprocess_config docs/bench_configs/fanout_1x100_1k.json \
+            --loopback --clients 2 --duration_sec 2 --measure_fanout > tcp.txt
+          grep -E '^fanout generated=[1-9][0-9]* complete=[1-9]' tcp.txt
+          grep -E '^resources .* payload_bytes=[1-9][0-9]* loopback_tx_bytes=[1-9]' tcp.txt
+
       - name: Record/replay smoke
         run: |
           ./build/mdd_server --config ./instruments.json --record_path /tmp/ci.record &

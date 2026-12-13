@@ -18,12 +18,14 @@ CASES = [
 ]
 
 
-def trial(binary, case, run):
+def trial(binary, case, run, transport):
     name, limit, drop, delay = case
     cmd = [binary, "--inprocess_config", ROOT / "docs/bench_configs/fanout_1x100_1k.json",
            "--measure_fanout", "--clients", "4", "--warmup_sec", "1", "--duration_sec", "3",
            "--queue_limit_per_instrument", str(limit), "--drop_every_n", str(drop),
            "--incremental_processing_delay_ms", str(delay), "--slow_clients", "1" if delay else "0"]
+    if transport == "loopback":
+        cmd.append("--loopback")
     output = subprocess.check_output(cmd, text=True, timeout=30)
     fields = {}
     ages = []
@@ -36,6 +38,10 @@ def trial(binary, case, run):
             ages.append(int(values["mean"]))
         fields[key] = values
 
+    resources = fields["resources"]
+    if (int(resources["payload_bytes"]) < int(resources["snapshot_bytes"])
+            or int(resources["payload_bytes"]) == 0 or float(resources["cpu_ms"]) <= 0):
+        raise ValueError(f"invalid resource counters in {name}")
     coverage = fields["fanout"]
     counters = fields["client_counters"]
     server = fields["server_counters_delta"]
@@ -46,7 +52,10 @@ def trial(binary, case, run):
         raise ValueError(f"inconsistent {name} trial\n{output}")
     if name == "blackout" and (int(counters["delivered"]) or not int(counters["resyncs"])):
         raise ValueError("blackout did not exercise recovery")
-    return dict(run=run, case=name, queue=limit, drop_every_n=drop, client0_delay_ms=delay,
+    return dict(run=run, case=name, transport=transport, queue=limit, drop_every_n=drop,
+                client0_delay_ms=delay, wall_ms=resources["wall_ms"], cpu_ms=resources["cpu_ms"],
+                payload_bytes=resources["payload_bytes"], snapshot_bytes=resources["snapshot_bytes"],
+                loopback_tx_bytes=resources.get("loopback_tx_bytes", ""),
                 **coverage, client0_age_ns=ages[0], other_median_age_ns=statistics.median(ages[1:]),
                 window_p99_ns=width.get("p99", ""), snapshot_samples=fields["snapshot_latency_ns"]["samples"],
                 **counters, **server)
@@ -55,17 +64,20 @@ def trial(binary, case, run):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "build/mdd_loadtest")
+    parser.add_argument("--transport", choices=("inprocess", "loopback", "both"), default="inprocess")
     args = parser.parse_args()
+    modes = ["inprocess", "loopback"] if args.transport == "both" else [args.transport]
     writer = None
     for i in range(len(CASES)):
         # Each case occupies each position once.
-        for case in CASES[i:] + CASES[:i]:
-            row = trial(args.binary.resolve(), case, i + 1)
-            if writer is None:
-                writer = csv.DictWriter(sys.stdout, fieldnames=row, lineterminator="\n")
-                writer.writeheader()
-            writer.writerow(row)
-            sys.stdout.flush()
+        for j, case in enumerate(CASES[i:] + CASES[:i]):
+            for mode in (modes if (i + j) % 2 == 0 else reversed(modes)):
+                row = trial(args.binary.resolve(), case, i + 1, mode)
+                if writer is None:
+                    writer = csv.DictWriter(sys.stdout, fieldnames=row, lineterminator="\n")
+                    writer.writeheader()
+                writer.writerow(row)
+                sys.stdout.flush()
 
 
 if __name__ == "__main__":

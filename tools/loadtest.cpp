@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -39,6 +40,7 @@ struct CliOptions {
   uint32_t warmup_sec = 1;
   std::optional<uint32_t> slow_clients;
   bool measure_fanout = false;
+  bool loopback = false;
   uint32_t depth = 10;
   uint32_t incremental_processing_delay_ms = 0;
   std::vector<std::string> instruments;
@@ -93,16 +95,21 @@ struct InProcessHarness {
     service_options.server_build_id = "mdd_loadtest_inprocess";
     service_options.queue_limit_per_instrument = options.queue_limit_per_instrument;
     service_options.drop_every_n = options.drop_every_n;
+    service_options.measure_payload = options.measure_fanout;
 
     service = std::make_unique<mdd::server::MarketDataServiceImpl>(runtime_config, options.seed,
                                                                    service_options);
 
     grpc::ServerBuilder builder;
+    int port = 0;
+    if (options.loopback) {
+      builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    }
     builder.RegisterService(service.get());
     server = builder.BuildAndStart();
-    if (!server) {
+    if (!server || (options.loopback && !port)) {
       if (error != nullptr) {
-        *error = "failed to start in-process server";
+        *error = "failed to start local server";
       }
       return false;
     }
@@ -110,7 +117,12 @@ struct InProcessHarness {
     service->StartSimulation();
 
     grpc::ChannelArguments args;
-    channel = server->InProcessChannel(args);
+    if (options.loopback) {
+      channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(port),
+                                    grpc::InsecureChannelCredentials());
+    } else {
+      channel = server->InProcessChannel(args);
+    }
     if (!channel) {
       if (error != nullptr) {
         *error = "failed to create in-process channel";
@@ -191,6 +203,8 @@ bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
       uint32_t n = 0;
       if (!next_number(&n)) return false;
       options->slow_clients = n;
+    } else if (arg == "--loopback") {
+      options->loopback = true;
     } else if (arg == "--measure_fanout") {
       options->measure_fanout = true;
     } else if (arg == "--instrument") {
@@ -228,6 +242,10 @@ bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
       *error = "clients and queue limit must be positive, slow_clients cannot exceed clients";
     return false;
   }
+  if (options->loopback && options->inprocess_config.empty()) {
+    if (error) *error = "--loopback requires --inprocess_config";
+    return false;
+  }
   if (options->duration_sec == 0) {
     if (error != nullptr) {
       *error = "--duration_sec must be > 0";
@@ -253,24 +271,24 @@ bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
 }
 
 void PrintUsage() {
-  std::cerr
-      << "Usage: mdd_loadtest [--host <host:port> | --inprocess_config <path>] "
-      << "[options]\n"
-      << "  --instrument <id>   repeatable, optional with --inprocess_config\n"
-      << "  --synthetic_instruments <n>   replicate first config instrument n times\n"
-      << "  --server_metrics_endpoint <http://host:port/metrics>\n"
-      << "  --clients <n>\n"
-      << "  --duration_sec <n>   measurement window (after warmup)\n"
-      << "  --warmup_sec <n>     excluded from all measurements (default 1)\n"
-      << "  --depth <n>\n"
-      << "  --incremental_processing_delay_ms <ms>\n"
-      << "  --slow_clients <n>  delay only the first n clients (default all)\n"
-      << "  --measure_fanout    measure book age and delivery windows for one in-process symbol\n"
-      << "  --seed <n>\n"
-      << "  --drop_every_n <n>\n"
-      << "  --queue_limit_per_instrument <n>\n"
-      << "  --verbose_logs\n"
-      << "  --help\n";
+  std::cerr << "Usage: mdd_loadtest [--host <host:port> | --inprocess_config <path>] "
+            << "[options]\n"
+            << "  --instrument <id>   repeatable, optional with --inprocess_config\n"
+            << "  --synthetic_instruments <n>   replicate first config instrument n times\n"
+            << "  --server_metrics_endpoint <http://host:port/metrics>\n"
+            << "  --clients <n>\n"
+            << "  --duration_sec <n>   measurement window (after warmup)\n"
+            << "  --warmup_sec <n>     excluded from all measurements (default 1)\n"
+            << "  --depth <n>\n"
+            << "  --incremental_processing_delay_ms <ms>\n"
+            << "  --slow_clients <n>  delay only the first n clients (default all)\n"
+            << "  --loopback   use localhost TCP for the embedded server\n"
+            << "  --measure_fanout    measure book age and delivery windows for one local symbol\n"
+            << "  --seed <n>\n"
+            << "  --drop_every_n <n>\n"
+            << "  --queue_limit_per_instrument <n>\n"
+            << "  --verbose_logs\n"
+            << "  --help\n";
 }
 
 struct HttpEndpoint {
@@ -580,7 +598,7 @@ int main(int argc, char** argv) {
   }
 
   if (options.measure_fanout && (!inprocess.service || options.instruments.size() != 1)) {
-    std::cerr << "error: --measure_fanout requires one in-process instrument\n";
+    std::cerr << "error: --measure_fanout requires one local instrument\n";
     return 1;
   }
   const auto source_seq = [&] {
@@ -683,6 +701,20 @@ int main(int argc, char** argv) {
     }
   }
 
+  // Linux loopback counts include both directions, protocol overhead and any
+  // unrelated local traffic on this host. They are not per-socket counters.
+  const auto loopback_bytes = [&]() -> std::optional<uint64_t> {
+    uint64_t bytes = 0;
+    if (options.loopback && options.measure_fanout &&
+        std::ifstream("/sys/class/net/lo/statistics/tx_bytes") >> bytes)
+      return bytes;
+    return std::nullopt;
+  };
+  const auto interface_before = loopback_bytes();
+  const auto* payload = options.measure_fanout ? &inprocess.service->Payload() : nullptr;
+  const auto snapshots_before = payload ? payload->snapshots.load() : 0;
+  const auto other_before = payload ? payload->other.load() : 0;
+  const auto cpu_before = std::clock();
   const auto initial_seq = source_seq();
   const auto begin_ns = mdd::common::NowNs();
   collecting.store(true);
@@ -692,6 +724,10 @@ int main(int argc, char** argv) {
   collecting.store(false);
   const auto end_ns = mdd::common::NowNs();
   const auto final_seq = source_seq();
+  const auto cpu_after = std::clock();
+  const auto interface_after = loopback_bytes();
+  const auto snapshot_bytes = payload ? payload->snapshots.load() - snapshots_before : 0;
+  const auto other_bytes = payload ? payload->other.load() - other_before : 0;
 
   std::optional<mdd::common::MetricsSnapshot> final_metrics;
   if (!options.inprocess_config.empty()) {
@@ -726,11 +762,11 @@ int main(int argc, char** argv) {
                               stats.snapshot_latencies_ns.end());
   }
   std::cout << "=== mdd_loadtest summary ===\n";
-  std::cout << "mode=" << (options.inprocess_config.empty() ? "remote" : "inprocess")
-            << " host=" << options.host << " clients=" << options.clients
-            << " instruments=" << options.instruments.size() << " depth=" << options.depth
-            << " warmup_sec=" << options.warmup_sec << " duration_sec=" << options.duration_sec
-            << " slow_clients="
+  const char* mode = options.loopback ? "loopback" : (inprocess.service ? "inprocess" : "remote");
+  std::cout << "mode=" << mode << " host=" << (inprocess.service ? "local" : options.host)
+            << " clients=" << options.clients << " instruments=" << options.instruments.size()
+            << " depth=" << options.depth << " warmup_sec=" << options.warmup_sec
+            << " duration_sec=" << options.duration_sec << " slow_clients="
             << (options.incremental_processing_delay_ms
                     ? options.slow_clients.value_or(options.clients)
                     : 0)
@@ -741,6 +777,18 @@ int main(int argc, char** argv) {
   PrintLatency("incremental_latency_ns", &incremental_latencies);
   PrintLatency("snapshot_latency_ns", &snapshot_latencies);
   if (options.measure_fanout) {
+    if (cpu_before == static_cast<std::clock_t>(-1) || cpu_after < cpu_before) {
+      std::cerr << "invalid process CPU time\n";
+      return 2;
+    }
+    const double cpu_ms = 1000.0 * static_cast<double>(cpu_after - cpu_before) / CLOCKS_PER_SEC;
+    std::cout << "resources wall_ms=" << elapsed_sec * 1000.0 << " cpu_ms=" << cpu_ms
+              << " snapshot_bytes=" << snapshot_bytes
+              << " payload_bytes=" << snapshot_bytes + other_bytes;
+    if (interface_before && interface_after && *interface_after >= *interface_before) {
+      std::cout << " loopback_tx_bytes=" << *interface_after - *interface_before;
+    }
+    std::cout << "\n";
     try {
       PrintFanout(session_stats, begin_ns, end_ns, initial_seq, final_seq);
     } catch (const std::invalid_argument& ex) {
