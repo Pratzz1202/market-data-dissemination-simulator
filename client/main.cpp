@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <iostream>
@@ -249,10 +250,11 @@ int main(int argc, char** argv) {
                     << " last_seq=" << state->last_seq << "\n";
           const uint32_t display_depth = state->depth > 0 ? state->depth : options.depth;
           const auto bids = state->book.TopBids(display_depth);
-          const auto asks = state->book.TopAsks(display_depth);
+          auto asks = state->book.TopAsks(display_depth);
+          std::reverse(asks.begin(), asks.end());
           std::cout << "  asks (" << asks.size() << "):";
-          for (auto it = asks.rbegin(); it != asks.rend(); ++it) {
-            std::cout << " " << it->price << "x" << it->size;
+          for (const auto& level : asks) {
+            std::cout << " " << level.price << "x" << level.size;
           }
           std::cout << "\n  bids (" << bids.size() << "):";
           for (const auto& level : bids) {
