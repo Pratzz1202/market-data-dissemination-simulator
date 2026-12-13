@@ -16,7 +16,7 @@ class Recorder {
   ~Recorder();
 
   bool Open(const std::string& path, std::string* error);
-  void Close();
+  bool Close();
 
   bool Enabled() const;
 
@@ -29,6 +29,9 @@ class Recorder {
   mutable std::mutex mu_;
   std::ofstream out_;
   bool enabled_ = false;
+  uint64_t count_ = 0;
+  uint32_t crc_ = 0;
+  bool failed_ = false;
 };
 
 class RecordReader {
@@ -38,9 +41,14 @@ class RecordReader {
 
   std::optional<mdd::RecordedEvent> Next();
   bool Failed() const { return failed_; }
+  bool Verified() const { return verified_; }
 
  private:
   std::ifstream in_;
+  uint64_t count_ = 0;
+  uint32_t crc_ = 0;
+  bool legacy_ = false;
+  bool verified_ = false;
   bool failed_ = false;
 };
 

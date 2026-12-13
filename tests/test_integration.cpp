@@ -145,24 +145,53 @@ int TestGapInjectionAndResyncOverGrpc() {
 
   std::atomic<uint64_t> resyncs{0};
   mdd::client::ClientSessionCallbacks callbacks;
+  std::atomic<uint64_t> reset_seq{0};
+  std::atomic<bool> resumed{false};
   callbacks.on_resync_requested = [&](const std::string&) { resyncs.fetch_add(1); };
+  callbacks.on_snapshot = [&](const mdd::Snapshot& s) {
+    if (s.is_reset()) reset_seq.store(s.snapshot_seq());
+  };
+  callbacks.on_incremental_msg = [&](const mdd::Incremental& inc) {
+    if (reset_seq.load() && inc.prev_seq() == reset_seq.load()) resumed.store(true);
+  };
   client->SetCallbacks(std::move(callbacks));
 
   client->Start();
   client->Subscribe("BTC-USD", 10);
 
-  const bool ok = WaitUntil(
-      [&] {
-        const auto state = client->GetInstrumentState("BTC-USD");
-        return resyncs.load() > 0 && state.has_value() && state->has_seq && state->last_seq > 0;
-      },
-      std::chrono::milliseconds(5000));
+  const bool ok = WaitUntil([&] { return resumed.load(); }, std::chrono::milliseconds(5000));
 
   client->Stop();
 
   CHECK(ok);
   CHECK(resyncs.load() > 0);
 
+  return 0;
+}
+
+int TestNoIncrementalsReachClient() {
+  mdd::server::ServiceOptions options;
+  options.drop_every_n = 1;
+  InProcessServerHarness harness(BuildConfig(100), 123, options);
+  auto client = MakeClient(harness.Channel(), false);
+  std::atomic<uint64_t> initial{0}, recovered{0}, delivered{0};
+  mdd::client::ClientSessionCallbacks callbacks;
+  callbacks.on_snapshot = [&](const mdd::Snapshot& snapshot) {
+    if (snapshot.is_reset()) {
+      recovered.store(snapshot.snapshot_seq());
+    } else {
+      initial.store(snapshot.snapshot_seq());
+    }
+  };
+  callbacks.on_incremental = [&] { delivered.fetch_add(1); };
+  client->SetCallbacks(std::move(callbacks));
+  client->Start();
+  client->Subscribe("BTC-USD", 10);
+  const bool advanced =
+      WaitUntil([&] { return recovered.load() > initial.load(); }, std::chrono::milliseconds(2500));
+  client->Stop();
+  CHECK(advanced);
+  CHECK(delivered.load() == 0);
   return 0;
 }
 
@@ -358,6 +387,7 @@ int main() {
 
   if (TestClientBookMatchesServerBook() != 0) return 1;
   if (TestSubscribeSnapshotIncrementalOverGrpc() != 0) return 1;
+  if (TestNoIncrementalsReachClient() != 0) return 1;
   if (TestGapInjectionAndResyncOverGrpc() != 0) return 1;
   if (TestBackpressureDropAndResetOverGrpc() != 0) return 1;
   if (TestFanoutConsistencyOverGrpc() != 0) return 1;

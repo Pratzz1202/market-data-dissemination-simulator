@@ -1,6 +1,8 @@
 #include "server/publisher.h"
 
+#include <algorithm>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 
 #include "common/logging.h"
@@ -21,38 +23,49 @@ ClientConnection::ClientConnection(const std::string& client_id,
 
 const std::string& ClientConnection::ClientId() const { return client_id_; }
 
-bool ClientConnection::Enqueue(const std::string& instrument_id, const mdd::ServerMsg& msg,
-                               bool is_incremental) {
+bool ClientConnection::Enqueue(const std::string& instrument_id, const mdd::ServerMsg& msg) {
   std::lock_guard<std::mutex> lock(mu_);
-  if (closed_) {
-    return false;
-  }
+  if (closed_) return false;
 
   auto& queue = queues_[instrument_id];
-  if (is_incremental && queue.size() >= per_instrument_queue_limit_) {
-    return false;
+  if (msg.has_watermark() && !queue.empty()) return true;
+  if (msg.has_incremental()) {
+    if (!queue.empty() && queue.back().has_watermark()) {
+      queue.back() = msg;
+      return true;
+    }
+    if (queue.size() >= per_instrument_queue_limit_) return false;
   }
 
-  queue.push_back(msg);
-  if (ready_set_.insert(instrument_id).second) {
-    ready_.push_back(instrument_id);
+  if (instrument_id == kControlChannel) {
+    constexpr size_t max_controls = 256;
+    if (queue.size() >= max_controls) {
+      closed_ = true;
+      cv_.notify_all();
+      return false;
+    }
+    if (msg.has_unsubscribed() && msg.unsubscribed().instrument_id() != kControlChannel) {
+      const auto& id = msg.unsubscribed().instrument_id();
+      queues_.erase(id);
+      std::erase(ready_, id);
+    }
   }
+  if (queue.empty()) ready_.push_back(instrument_id);
+  queue.push_back(msg);
   cv_.notify_one();
   return true;
 }
 
 bool ClientConnection::EnqueueReset(const std::string& instrument_id, const mdd::ServerMsg& msg) {
   std::lock_guard<std::mutex> lock(mu_);
-  if (closed_) {
-    return false;
-  }
+  if (closed_) return false;
   auto& queue = queues_[instrument_id];
+  if (queue.empty()) ready_.push_back(instrument_id);
+  const auto replaced = std::count_if(queue.begin(), queue.end(),
+                                      [](const auto& item) { return item.has_incremental(); });
+  if (replaced > 0) common::GlobalMetrics().IncrementSuperseded(replaced);
   queue.clear();
-  dirty_.erase(instrument_id);
   queue.push_back(msg);
-  if (ready_set_.insert(instrument_id).second) {
-    ready_.push_back(instrument_id);
-  }
   cv_.notify_one();
   return true;
 }
@@ -68,54 +81,18 @@ bool ClientConnection::IsClosed() const {
   return closed_;
 }
 
-bool ClientConnection::IsDirty(const std::string& instrument_id) const {
-  std::lock_guard<std::mutex> lock(mu_);
-  const auto it = dirty_.find(instrument_id);
-  return it != dirty_.end() && it->second;
-}
-
-void ClientConnection::MarkDirty(const std::string& instrument_id) {
-  std::lock_guard<std::mutex> lock(mu_);
-  dirty_[instrument_id] = true;
-}
-
-void ClientConnection::ClearDirty(const std::string& instrument_id) {
-  std::lock_guard<std::mutex> lock(mu_);
-  dirty_[instrument_id] = false;
-}
-
-uint64_t ClientConnection::IncrementDropped(const std::string& instrument_id) {
-  std::lock_guard<std::mutex> lock(mu_);
-  return ++dropped_counts_[instrument_id];
-}
-
 bool ClientConnection::PopNext(mdd::ServerMsg* msg) {
   std::unique_lock<std::mutex> lock(mu_);
-  while (true) {
-    cv_.wait(lock, [&] { return closed_ || !ready_.empty(); });
+  cv_.wait(lock, [&] { return closed_ || !ready_.empty(); });
+  if (ready_.empty()) return false;
 
-    if (ready_.empty()) {
-      return false;  // closed and drained
-    }
-
-    const std::string instrument_id = std::move(ready_.front());
-    ready_.pop_front();
-    ready_set_.erase(instrument_id);
-
-    auto queue_it = queues_.find(instrument_id);
-    if (queue_it == queues_.end() || queue_it->second.empty()) {
-      continue;  // queue was cleared by a reset after becoming ready
-    }
-
-    *msg = std::move(queue_it->second.front());
-    queue_it->second.pop_front();
-
-    if (!queue_it->second.empty()) {
-      ready_.push_back(instrument_id);
-      ready_set_.insert(instrument_id);
-    }
-    return true;
-  }
+  std::string id = std::move(ready_.front());
+  ready_.pop_front();
+  auto& queue = queues_.at(id);
+  *msg = std::move(queue.front());
+  queue.pop_front();
+  if (!queue.empty()) ready_.push_back(std::move(id));
+  return true;
 }
 
 uint64_t ClientConnection::TotalPending() const {
@@ -191,7 +168,7 @@ bool Publisher::SendControl(const std::string& client_id, const mdd::ServerMsg& 
   if (client == nullptr) {
     return false;
   }
-  return client->Enqueue(kControlChannel, msg, false);
+  return client->Enqueue(kControlChannel, msg);
 }
 
 bool Publisher::SendSnapshotToClient(const std::string& client_id, const mdd::Snapshot& snapshot) {
@@ -219,6 +196,15 @@ bool Publisher::SendErrorToClient(const std::string& client_id, const std::strin
   return SendControl(client_id, msg);
 }
 
+void Publisher::PublishWatermark(const std::string& instrument_id, uint64_t seq) {
+  mdd::ServerMsg msg;
+  msg.mutable_watermark()->set_instrument_id(instrument_id);
+  msg.mutable_watermark()->set_seq(seq);
+  for (const auto& id : subscriptions_->SubscribersFor(instrument_id)) {
+    if (auto client = GetClient(id)) client->Enqueue(instrument_id, msg);
+  }
+}
+
 void Publisher::PublishIncremental(const mdd::Incremental& incremental) {
   const auto subscribers = subscriptions_->SubscribersFor(incremental.instrument_id());
   if (subscribers.empty()) {
@@ -239,41 +225,30 @@ void Publisher::PublishIncremental(const mdd::Incremental& incremental) {
     }
   }
 
-  std::optional<mdd::Snapshot> reset_snapshot_cache;
+  std::optional<mdd::ServerMsg> reset;
   mdd::ServerMsg msg;
   *msg.mutable_incremental() = incremental;
-
+  const auto& id = incremental.instrument_id();
   for (const auto& [client_id, client] : targets) {
-    if (client == nullptr || client->IsClosed()) {
+    if (client->Enqueue(id, msg)) {
+      common::GlobalMetrics().IncrementIncrementals();
       continue;
     }
+    if (client->IsClosed()) continue;
 
-    if (client->IsDirty(incremental.instrument_id())) {
-      if (!reset_snapshot_cache.has_value() && provider) {
-        reset_snapshot_cache = provider(incremental.instrument_id(), true, "BACKPRESSURE_RECOVERY");
-      }
-      if (reset_snapshot_cache.has_value()) {
-        mdd::ServerMsg reset_msg;
-        *reset_msg.mutable_snapshot() = reset_snapshot_cache.value();
-        if (client->EnqueueReset(incremental.instrument_id(), reset_msg)) {
-          common::GlobalMetrics().IncrementSnapshots();
-        }
-      }
-      continue;
+    // The caller holds the instrument publish lock. Recover at this sequence,
+    // even if trading stops immediately after the overflow.
+    common::GlobalMetrics().IncrementBackpressureDrops();
+    if (!reset) {
+      if (!provider) throw std::logic_error("missing snapshot provider");
+      reset.emplace();
+      *reset->mutable_snapshot() = provider(id, true, "BACKPRESSURE_RECOVERY");
     }
-
-    const bool enqueued = client->Enqueue(incremental.instrument_id(), msg, true);
-    if (!enqueued) {
-      client->MarkDirty(incremental.instrument_id());
-      const uint64_t dropped = client->IncrementDropped(incremental.instrument_id());
-      common::GlobalMetrics().IncrementBackpressureDrops();
+    if (client->EnqueueReset(id, *reset)) common::GlobalMetrics().IncrementSnapshots();
+    if (common::Logger::Instance().DebugEnabled()) {
       common::Logger::Instance().LogDebug("backpressure_drop",
-                                          {{"client_id", client_id},
-                                           {"instrument_id", incremental.instrument_id()},
-                                           {"dropped_count", common::ToString(dropped)}});
-      continue;
+                                          {{"client_id", client_id}, {"instrument_id", id}});
     }
-    common::GlobalMetrics().IncrementIncrementals();
   }
 }
 

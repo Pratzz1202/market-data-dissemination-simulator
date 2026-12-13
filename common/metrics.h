@@ -18,6 +18,7 @@ struct MetricsSnapshot {
   uint64_t total_resyncs = 0;
   uint64_t total_backpressure_drops = 0;
   uint64_t total_loss_simulated_drops = 0;
+  uint64_t total_superseded = 0;
   uint64_t total_drops = 0;
 };
 
@@ -31,6 +32,7 @@ class MetricsRegistry {
   void IncrementSnapshots(uint64_t v = 1);
   void IncrementIncrementals(uint64_t v = 1);
   void IncrementResyncs(uint64_t v = 1);
+  void IncrementSuperseded(uint64_t v) { total_superseded_.fetch_add(v); }
   void IncrementBackpressureDrops(uint64_t v = 1);
   void IncrementLossSimulatedDrops(uint64_t v = 1);
 
@@ -50,6 +52,7 @@ class MetricsRegistry {
   std::atomic<uint64_t> total_snapshots_{0};
   std::atomic<uint64_t> total_incrementals_{0};
   std::atomic<uint64_t> total_resyncs_{0};
+  std::atomic<uint64_t> total_superseded_{0};
   std::atomic<uint64_t> total_backpressure_drops_{0};
   std::atomic<uint64_t> total_loss_simulated_drops_{0};
 

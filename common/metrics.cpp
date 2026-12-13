@@ -37,6 +37,7 @@ MetricsSnapshot MetricsRegistry::Snapshot() const {
   snapshot.total_resyncs = total_resyncs_.load();
   snapshot.total_backpressure_drops = total_backpressure_drops_.load();
   snapshot.total_loss_simulated_drops = total_loss_simulated_drops_.load();
+  snapshot.total_superseded = total_superseded_.load();
   snapshot.total_drops = snapshot.total_backpressure_drops + snapshot.total_loss_simulated_drops;
 
   {
@@ -83,6 +84,9 @@ std::string MetricsRegistry::ToPrometheusText() const {
   oss << "# HELP mdd_resyncs_total Client resync requests served.\n";
   oss << "# TYPE mdd_resyncs_total counter\n";
   oss << "mdd_resyncs_total " << s.total_resyncs << "\n";
+  oss << "# HELP mdd_superseded_total Pending incrementals replaced by a snapshot.\n";
+  oss << "# TYPE mdd_superseded_total counter\n";
+  oss << "mdd_superseded_total " << s.total_superseded << "\n";
   oss << "# HELP mdd_backpressure_drops_total Incrementals dropped on full client queues.\n";
   oss << "# TYPE mdd_backpressure_drops_total counter\n";
   oss << "mdd_backpressure_drops_total " << s.total_backpressure_drops << "\n";

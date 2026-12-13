@@ -50,6 +50,7 @@ class OrderBook {
   const std::map<int64_t, int64_t, std::less<int64_t>>& Asks() const;
 
  private:
+  void ApplyValidated(const BookUpdate& update);
   std::map<int64_t, int64_t, std::greater<int64_t>> bids_;
   std::map<int64_t, int64_t, std::less<int64_t>> asks_;
 };

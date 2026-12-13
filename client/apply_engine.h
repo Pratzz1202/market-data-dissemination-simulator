@@ -39,6 +39,8 @@ class ApplyEngine {
   bool OnSnapshot(const mdd::Snapshot& snapshot);
   ApplyResult OnIncremental(const mdd::Incremental& incremental);
 
+  ApplyResult OnWatermark(const mdd::Watermark& watermark) const;
+  void OnDisconnect();
   bool BeginResync(const std::string& instrument_id);
   void EndResync(const std::string& instrument_id);
 

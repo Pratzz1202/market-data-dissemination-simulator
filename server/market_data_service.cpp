@@ -54,11 +54,8 @@ void MarketDataServiceImpl::StartSimulation() {
   }
 }
 
-void MarketDataServiceImpl::StopSimulation() {
-  const bool was_running = running_.exchange(false);
-  if (!was_running) {
-    return;
-  }
+bool MarketDataServiceImpl::StopSimulation() {
+  if (!running_.exchange(false)) return true;
 
   for (auto& thread : simulator_threads_) {
     if (thread.joinable()) {
@@ -66,11 +63,11 @@ void MarketDataServiceImpl::StopSimulation() {
     }
   }
   simulator_threads_.clear();
-  recorder_.Close();
+  return recorder_.Close();
 }
 
 grpc::Status MarketDataServiceImpl::Stream(
-    grpc::ServerContext* /*context*/,
+    grpc::ServerContext* context,
     grpc::ServerReaderWriter<mdd::ServerMsg, mdd::ClientMsg>* stream) {
   const std::string client_id = "client-" + common::ToString(client_counter_.fetch_add(1) + 1);
 
@@ -90,6 +87,7 @@ grpc::Status MarketDataServiceImpl::Stream(
   server_hello->add_capabilities("snapshot_incremental_v1");
   server_hello->add_capabilities("resync");
   server_hello->add_capabilities("reset");
+  server_hello->add_capabilities("watermark");
   publisher_.SendControl(client_id, hello);
 
   mdd::ClientMsg incoming;
@@ -117,6 +115,10 @@ grpc::Status MarketDataServiceImpl::Stream(
       case mdd::ClientMsg::PAYLOAD_NOT_SET:
         publisher_.SendErrorToClient(client_id, "", "EMPTY_MESSAGE", "empty client message");
         break;
+    }
+    if (connection->IsClosed()) {
+      context->TryCancel();
+      break;
     }
   }
 
@@ -208,7 +210,7 @@ void MarketDataServiceImpl::HandleResync(const std::string& client_id,
   const auto snapshot =
       simulator_.BuildSnapshot(instrument_id, 0, true, "CLIENT_RESYNC:" + resync_request.reason());
 
-  publisher_.SendSnapshotToClient(client_id, snapshot);
+  if (!publisher_.SendSnapshotToClient(client_id, snapshot)) return;
   common::GlobalMetrics().IncrementResyncs();
   common::Logger::Instance().Log(
       "resync_served", {{"client_id", client_id},
@@ -228,15 +230,25 @@ void MarketDataServiceImpl::RunInstrumentLoop(const std::string& instrument_id) 
   const uint32_t updates_per_sec = simulator_.UpdatesPerSec(instrument_id);
   const auto period =
       std::chrono::nanoseconds(1000000000ull / std::max<uint32_t>(1, updates_per_sec));
-  auto next = std::chrono::steady_clock::now();
+  using Clock = std::chrono::steady_clock;
+  constexpr auto heartbeat = std::chrono::milliseconds(250);
+  auto next = Clock::now();
+  auto check_at = next + heartbeat;
   std::mutex& publish_mu = publish_mu_.at(instrument_id);
   auto& logger = common::Logger::Instance();
 
   while (running_.load()) {
-    next += period;
-
+    std::this_thread::sleep_until(std::min(next, check_at));
+    if (!running_.load()) break;
+    const auto now = Clock::now();
     try {
       std::lock_guard<std::mutex> publish_lock(publish_mu);
+      if (now >= check_at) {
+        check_at = now + heartbeat;
+        publisher_.PublishWatermark(instrument_id, simulator_.CurrentSeq(instrument_id));
+      }
+      if (now < next) continue;
+      next += period;
       const auto incremental = simulator_.GenerateIncremental(instrument_id);
 
       // The record stream captures generated truth. --drop_every_n simulates
@@ -280,8 +292,6 @@ void MarketDataServiceImpl::RunInstrumentLoop(const std::string& instrument_id) 
       common::Logger::Instance().Log("simulation_error",
                                      {{"instrument_id", instrument_id}, {"message", ex.what()}});
     }
-
-    std::this_thread::sleep_until(next);
   }
 }
 

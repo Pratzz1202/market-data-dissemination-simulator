@@ -126,6 +126,7 @@ bool ClientSession::WriteInitialHandshake(
   payload->add_capabilities("resync");
   payload->add_capabilities("reset");
   payload->add_capabilities("auto_reconnect");
+  payload->add_capabilities("watermark");
   return stream->Write(hello);
 }
 
@@ -219,6 +220,7 @@ void ClientSession::Run() {
       stream_active.store(false);
     }
     stream_connected_.store(false);
+    apply_engine_.OnDisconnect();
     queue_cv_.notify_all();
     if (writer_thread.joinable()) {
       writer_thread.join();
@@ -319,6 +321,13 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
       }
       break;
     }
+    case mdd::ServerMsg::kWatermark: {
+      const auto result = apply_engine_.OnWatermark(msg.watermark());
+      if (result.decision == ApplyDecision::kNeedResync) {
+        RequestResync(msg.watermark().instrument_id(), result.reason, result.expected_prev);
+      }
+      break;
+    }
     case mdd::ServerMsg::kSnapshot: {
       if (!apply_engine_.OnSnapshot(msg.snapshot())) {
         const auto& id = msg.snapshot().instrument_id();
@@ -327,7 +336,9 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
         break;
       }
       if (msg.snapshot().server_timestamp_ns() > 0 && callbacks_.on_snapshot_latency_ns) {
-        callbacks_.on_snapshot_latency_ns(common::NowNs() - msg.snapshot().server_timestamp_ns());
+        const auto now = common::NowNs();
+        if (now >= msg.snapshot().server_timestamp_ns())
+          callbacks_.on_snapshot_latency_ns(now - msg.snapshot().server_timestamp_ns());
       }
       if (options_.verbose) {
         common::Logger::Instance().Log(
@@ -348,8 +359,9 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
       const auto result = apply_engine_.OnIncremental(msg.incremental());
       if (result.decision == ApplyDecision::kApplied) {
         if (msg.incremental().server_timestamp_ns() > 0 && callbacks_.on_incremental_latency_ns) {
-          callbacks_.on_incremental_latency_ns(common::NowNs() -
-                                               msg.incremental().server_timestamp_ns());
+          const auto now = common::NowNs();
+          if (now >= msg.incremental().server_timestamp_ns())
+            callbacks_.on_incremental_latency_ns(now - msg.incremental().server_timestamp_ns());
         }
         if (callbacks_.on_incremental_msg) {
           callbacks_.on_incremental_msg(msg.incremental());

@@ -11,7 +11,6 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "mdd.grpc.pb.h"
@@ -27,11 +26,8 @@ class ClientConnection {
 
   const std::string& ClientId() const;
 
-  // Incrementals respect the per-instrument bound and are rejected when the
-  // queue is full. Non-incremental messages (control, snapshots) bypass the
-  // bound: they are rare and small, and dropping them loses pongs, errors,
-  // and unsubscribe confirmations.
-  bool Enqueue(const std::string& instrument_id, const mdd::ServerMsg& msg, bool is_incremental);
+  // A watermark never displaces data or consumes an incremental slot.
+  bool Enqueue(const std::string& instrument_id, const mdd::ServerMsg& msg);
 
   // Replaces everything pending for the instrument with the given message
   // (reset-snapshot semantics: queued incrementals are stale once a newer
@@ -40,11 +36,6 @@ class ClientConnection {
 
   void Close();
   bool IsClosed() const;
-
-  bool IsDirty(const std::string& instrument_id) const;
-  void MarkDirty(const std::string& instrument_id);
-  void ClearDirty(const std::string& instrument_id);
-  uint64_t IncrementDropped(const std::string& instrument_id);
 
   // Blocks until a message is available; returns false once closed and
   // drained. Never yields an empty message.
@@ -65,11 +56,7 @@ class ClientConnection {
   bool closed_ = false;
 
   std::unordered_map<std::string, std::deque<mdd::ServerMsg>> queues_;
-  std::unordered_map<std::string, bool> dirty_;
-  std::unordered_map<std::string, uint64_t> dropped_counts_;
-
   std::deque<std::string> ready_;
-  std::unordered_set<std::string> ready_set_;
 };
 
 class Publisher {
@@ -94,6 +81,7 @@ class Publisher {
   bool SendErrorToClient(const std::string& client_id, const std::string& instrument_id,
                          const std::string& code, const std::string& message);
 
+  void PublishWatermark(const std::string& instrument_id, uint64_t seq);
   void PublishIncremental(const mdd::Incremental& incremental);
   void PublishSnapshotToSubscribers(const std::string& instrument_id,
                                     const mdd::Snapshot& snapshot);

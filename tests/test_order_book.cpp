@@ -39,6 +39,16 @@ int TestNegativeSizeRejected() {
   return 0;
 }
 
+int TestInvalidBatchPreservesBook() {
+  using namespace mdd::server;
+  OrderBook book;
+  CHECK(book.Apply({Side::kBid, UpdateType::kUpsert, 101, 7}));
+  CHECK(!book.ApplyBatch(
+      {{Side::kBid, UpdateType::kClear, 0, 0}, {Side::kAsk, UpdateType::kUpsert, 104, -1}}));
+  CHECK(book.Bids().at(101) == 7 && book.Asks().empty());
+  return 0;
+}
+
 int TestCrossingDetection() {
   mdd::server::OrderBook book;
   std::string error;
@@ -54,6 +64,7 @@ int TestCrossingDetection() {
 }  // namespace
 
 int main() {
+  if (TestInvalidBatchPreservesBook() != 0) return 1;
   if (TestUpsertAndRemove() != 0) return 1;
   if (TestNegativeSizeRejected() != 0) return 1;
   if (TestCrossingDetection() != 0) return 1;

@@ -107,6 +107,12 @@ message Pong {
   uint64 server_timestamp_ns = 2;
 }
 
+// Latest generated sequence, including updates omitted by loss simulation.
+message Watermark {
+  string instrument_id = 1;
+  uint64 seq = 2;
+}
+
 message ServerMsg {
   oneof payload {
     ServerHello server_hello = 1;
@@ -115,6 +121,7 @@ message ServerMsg {
     Unsubscribed unsubscribed = 4;
     StreamError error = 5;
     Pong pong = 6;
+    Watermark watermark = 7;
   }
 }
 

@@ -30,6 +30,7 @@ bool ApplyEngine::OnSnapshot(const mdd::Snapshot& snapshot) {
   if (it == states_.end() || !it->second.subscribed || !common::ValidSnapshot(snapshot))
     return false;
   auto& state = it->second;
+  if (state.has_seq && snapshot.snapshot_seq() < state.last_seq) return false;
   state.has_seq = true;
   state.resync_inflight = false;
   state.last_seq = snapshot.snapshot_seq();
@@ -94,6 +95,25 @@ ApplyResult ApplyEngine::OnIncremental(const mdd::Incremental& incremental) {
   result.reason = "APPLIED";
   result.seq = incremental.seq();
   return result;
+}
+
+ApplyResult ApplyEngine::OnWatermark(const mdd::Watermark& watermark) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  const auto it = states_.find(watermark.instrument_id());
+  if (it == states_.end() || !it->second.subscribed || it->second.resync_inflight) return {};
+  const auto& state = it->second;
+  if (state.has_seq && watermark.seq() <= state.last_seq) return {};
+  return {ApplyDecision::kNeedResync, "WATERMARK_GAP", state.last_seq, watermark.seq(), 0};
+}
+
+void ApplyEngine::OnDisconnect() {
+  std::lock_guard<std::mutex> lock(mu_);
+  for (auto& [_, state] : states_) {
+    state.book.Clear();
+    state.has_seq = false;
+    state.last_seq = 0;
+    state.resync_inflight = false;
+  }
 }
 
 bool ApplyEngine::BeginResync(const std::string& instrument_id) {

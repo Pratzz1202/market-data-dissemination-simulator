@@ -4,49 +4,54 @@
 
 namespace mdd::server {
 
-bool OrderBook::Apply(const BookUpdate& update, std::string* error) {
-  auto fail = [error](const std::string& msg) {
-    if (error != nullptr) {
-      *error = msg;
-    }
-    return false;
-  };
+namespace {
+bool Valid(const BookUpdate& update, std::string* error) {
+  const char* problem = nullptr;
+  if (update.side != Side::kBid && update.side != Side::kAsk) {
+    problem = "unknown side";
+  } else if (update.price < 0) {
+    problem = "price must be >= 0";
+  } else if (update.type == UpdateType::kUpsert) {
+    if (update.size <= 0) problem = "upsert size must be > 0";
+  } else if (update.type != UpdateType::kRemove && update.type != UpdateType::kClear) {
+    problem = "unknown update type";
+  }
+  if (problem && error) *error = problem;
+  return !problem;
+}
+}  // namespace
 
-  auto apply_on_side = [&](auto& side_map) {
+void OrderBook::ApplyValidated(const BookUpdate& update) {
+  auto apply = [&](auto& levels) {
     switch (update.type) {
       case UpdateType::kUpsert:
-        if (update.size <= 0) {
-          return fail("upsert size must be > 0");
-        }
-        side_map[update.price] = update.size;
-        return true;
+        levels[update.price] = update.size;
+        break;
       case UpdateType::kRemove:
-        side_map.erase(update.price);
-        return true;
+        levels.erase(update.price);
+        break;
       case UpdateType::kClear:
-        side_map.clear();
-        return true;
-      default:
-        return fail("unknown update type");
+        levels.clear();
+        break;
     }
   };
+  if (update.side == Side::kBid)
+    apply(bids_);
+  else
+    apply(asks_);
+}
 
-  if (update.price < 0) {
-    return fail("price must be >= 0");
-  }
-
-  if (update.side == Side::kBid) {
-    return apply_on_side(bids_);
-  }
-  return apply_on_side(asks_);
+bool OrderBook::Apply(const BookUpdate& update, std::string* error) {
+  if (!Valid(update, error)) return false;
+  ApplyValidated(update);
+  return true;
 }
 
 bool OrderBook::ApplyBatch(const std::vector<BookUpdate>& updates, std::string* error) {
   for (const auto& update : updates) {
-    if (!Apply(update, error)) {
-      return false;
-    }
+    if (!Valid(update, error)) return false;
   }
+  for (const auto& update : updates) ApplyValidated(update);
   return true;
 }
 

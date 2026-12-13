@@ -34,7 +34,8 @@ class MarketDataServiceImpl final : public mdd::MarketDataService::Service {
   ~MarketDataServiceImpl() override;
 
   void StartSimulation();
-  void StopSimulation();
+  bool StopSimulation();
+  uint64_t CurrentSeq(const std::string& id) const { return simulator_.CurrentSeq(id); }
 
   grpc::Status Stream(grpc::ServerContext* context,
                       grpc::ServerReaderWriter<mdd::ServerMsg, mdd::ClientMsg>* stream) override;

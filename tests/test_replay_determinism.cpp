@@ -1,4 +1,5 @@
 #include <filesystem>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -201,6 +202,7 @@ int TestRecordReplayFinalStateConsistency() {
   }
 
   CHECK(!reader.Failed());
+  CHECK(reader.Verified());
   CHECK(has_seq);
   CHECK(last_seq == expected_snapshot.snapshot_seq());
 
@@ -218,6 +220,44 @@ int TestRecordReplayFinalStateConsistency() {
     CHECK(replay_asks[static_cast<size_t>(i)].size == expected_snapshot.asks(i).size());
   }
 
+  return 0;
+}
+
+int TestRecordingBoundaries() {
+  const ScopedTempFile file("mdd_boundary_" + mdd::common::ToString(mdd::common::NowNs()));
+  mdd::common::Recorder recorder;
+  CHECK(recorder.Open(file.path, nullptr));
+  mdd::Snapshot snapshot;
+  snapshot.set_instrument_id("BOOK");
+  CHECK(recorder.RecordSnapshot(snapshot));
+  CHECK(recorder.RecordSnapshot(snapshot));
+  CHECK(recorder.Close());
+  std::ifstream in(file.path, std::ios::binary);
+  const std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  CHECK(data.substr(0, 4) == "MDD2");
+  in.close();
+  // Includes exact frame boundaries, missing footer and partial footer.
+  for (size_t n = 4; n < data.size(); ++n) {
+    std::ofstream(file.path, std::ios::binary) << data.substr(0, n);
+    mdd::common::RecordReader reader;
+    CHECK(reader.Open(file.path, nullptr));
+    while (reader.Next()) {
+    }
+    CHECK(reader.Failed() && !reader.Verified());
+  }
+  // This edit still parses as a valid protobuf.
+  auto changed = data;
+  changed.at(changed.find("BOOK")) = 'L';
+  std::ofstream(file.path, std::ios::binary) << changed;
+  mdd::common::RecordReader reader;
+  CHECK(reader.Open(file.path, nullptr));
+  CHECK(reader.Next()->snapshot().instrument_id() == "LOOK");
+  CHECK(reader.Next().has_value());
+  CHECK(!reader.Next() && reader.Failed());
+  std::ofstream(file.path, std::ios::binary) << data.substr(4, data.size() - 20);
+  CHECK(reader.Open(file.path, nullptr));
+  CHECK(reader.Next() && reader.Next() && !reader.Next());
+  CHECK(!reader.Failed() && !reader.Verified());
   return 0;
 }
 
@@ -251,6 +291,7 @@ int TestCorruptRecords() {
 
 int main() {
   if (TestVolatilityAffectsPricesWithoutCrossing() != 0) return 1;
+  if (TestRecordingBoundaries() != 0) return 1;
   if (TestCorruptRecords() != 0) return 1;
   if (TestDeterministicSequenceWithSeed() != 0) return 1;
   if (TestRecordReplayFinalStateConsistency() != 0) return 1;

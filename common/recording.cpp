@@ -1,5 +1,8 @@
 #include "common/recording.h"
 
+#include <array>
+#include <string_view>
+
 #include "common/logging.h"
 
 namespace mdd::common {
@@ -10,59 +13,45 @@ namespace {
 // this bound means a corrupt or foreign file, not real data.
 constexpr uint32_t kMaxRecordBytes = 64u * 1024u * 1024u;
 
-// The length prefix is encoded little-endian byte by byte so record files are
-// portable across hosts regardless of native endianness.
-bool WriteSizedMessage(std::ostream* out, const google::protobuf::Message& msg) {
-  if (out == nullptr) {
-    return false;
-  }
-  const auto size_u64 = msg.ByteSizeLong();
-  if (size_u64 > static_cast<size_t>(kMaxRecordBytes)) {
-    return false;
-  }
+constexpr std::string_view kMagic = "MDD2";
 
-  const uint32_t size = static_cast<uint32_t>(size_u64);
-  std::string payload;
-  payload.resize(size);
-  if (!msg.SerializeToArray(payload.data(), static_cast<int>(payload.size()))) {
-    return false;
-  }
-
-  const char header[4] = {
-      static_cast<char>(size & 0xFFu),
-      static_cast<char>((size >> 8u) & 0xFFu),
-      static_cast<char>((size >> 16u) & 0xFFu),
-      static_cast<char>((size >> 24u) & 0xFFu),
-  };
-  out->write(header, sizeof(header));
-  out->write(payload.data(), static_cast<std::streamsize>(payload.size()));
-  return out->good();
+// Reflected Castagnoli polynomial. Cover the exact framing and payload bytes.
+uint32_t Extend(uint32_t crc, std::string_view bytes) {
+  static constexpr auto table = [] {
+    std::array<uint32_t, 256> values{};
+    for (uint32_t i = 0; i < values.size(); ++i) {
+      uint32_t x = i;
+      for (int bit = 0; bit < 8; ++bit) x = (x >> 1) ^ ((x & 1) ? 0x82f63b78U : 0U);
+      values[i] = x;
+    }
+    return values;
+  }();
+  crc = ~crc;
+  for (unsigned char byte : bytes) crc = table[(crc ^ byte) & 255U] ^ (crc >> 8);
+  return ~crc;
 }
 
-bool ReadSizedMessage(std::istream* in, google::protobuf::Message* msg) {
-  if (in == nullptr || msg == nullptr) {
-    return false;
+std::string LittleEndian(uint64_t value, size_t size) {
+  std::string bytes(size, '\0');
+  for (char& byte : bytes) {
+    byte = static_cast<char>(value & 255U);
+    value >>= 8;
   }
-  char header[4] = {};
-  in->read(header, sizeof(header));
-  if (!in->good()) {
-    return false;
-  }
-  const uint32_t size = static_cast<uint32_t>(static_cast<unsigned char>(header[0])) |
-                        (static_cast<uint32_t>(static_cast<unsigned char>(header[1])) << 8u) |
-                        (static_cast<uint32_t>(static_cast<unsigned char>(header[2])) << 16u) |
-                        (static_cast<uint32_t>(static_cast<unsigned char>(header[3])) << 24u);
-  if (size > kMaxRecordBytes) {
-    return false;
-  }
+  return bytes;
+}
 
-  std::string payload(size, '\0');
-  in->read(payload.data(), static_cast<std::streamsize>(payload.size()));
-  if (!in->good()) {
-    return false;
+uint32_t Size(const std::string& header) {
+  uint32_t value = 0;
+  unsigned shift = 0;
+  for (unsigned char byte : header) {
+    value |= static_cast<uint32_t>(byte) << shift;
+    shift += 8;
   }
+  return value;
+}
 
-  return msg->ParseFromArray(payload.data(), static_cast<int>(payload.size()));
+std::string Footer(uint64_t count, uint32_t crc) {
+  return LittleEndian(0, 4) + LittleEndian(count, 8) + LittleEndian(crc, 4);
 }
 
 }  // namespace
@@ -79,17 +68,24 @@ bool Recorder::Open(const std::string& path, std::string* error) {
     }
     return false;
   }
-  enabled_ = true;
-  return true;
+  count_ = 0;
+  crc_ = 0;
+  out_ << kMagic;
+  failed_ = !out_;
+  enabled_ = !failed_;
+  if (failed_ && error) *error = "cannot write recording header";
+  return enabled_;
 }
 
-void Recorder::Close() {
+bool Recorder::Close() {
   std::lock_guard<std::mutex> lock(mu_);
   enabled_ = false;
   if (out_.is_open()) {
-    out_.flush();
+    if (!failed_) out_ << Footer(count_, crc_);
     out_.close();
+    if (!out_) failed_ = true;
   }
+  return !failed_;
 }
 
 bool Recorder::Enabled() const {
@@ -116,44 +112,76 @@ bool Recorder::WriteRecord(const mdd::RecordedEvent& event) {
   if (!enabled_ || !out_.is_open()) {
     return false;
   }
-  const bool ok = WriteSizedMessage(&out_, event);
-  if (!ok) {
-    Logger::Instance().Log("record_write_failed", {});
+  std::string payload;
+  if (event.ByteSizeLong() <= kMaxRecordBytes && event.SerializeToString(&payload)) {
+    const auto header = LittleEndian(payload.size(), 4);
+    if (out_ << header << payload) {
+      crc_ = Extend(Extend(crc_, header), payload);
+      ++count_;
+      return true;
+    }
   }
-  return ok;
+  failed_ = true;
+  enabled_ = false;
+  Logger::Instance().Log("record_write_failed", {});
+  return false;
 }
 
 bool RecordReader::Open(const std::string& path, std::string* error) {
-  failed_ = false;
+  Close();
+  failed_ = verified_ = false;
+  count_ = crc_ = 0;
   in_.open(path, std::ios::binary);
-  if (!in_.is_open()) {
-    if (error != nullptr) {
-      *error = "failed to open record file: " + path;
-    }
+  if (!in_) {
+    if (error) *error = "failed to open record file: " + path;
     return false;
+  }
+  std::string prefix(kMagic.size(), '\0');
+  in_.read(prefix.data(), static_cast<std::streamsize>(prefix.size()));
+  legacy_ = prefix != kMagic;
+  if (legacy_) {
+    in_.clear();
+    in_.seekg(0);
   }
   return true;
 }
 
 void RecordReader::Close() {
-  if (in_.is_open()) {
-    in_.close();
-  }
+  if (in_.is_open()) in_.close();
 }
 
 std::optional<mdd::RecordedEvent> RecordReader::Next() {
-  if (!in_.is_open() || failed_) {
+  if (!in_.is_open() || failed_ || verified_) return std::nullopt;
+  if (legacy_ && in_.peek() == std::char_traits<char>::eof() && in_.eof() && !in_.bad())
     return std::nullopt;
-  }
 
-  mdd::RecordedEvent event;
-  if (in_.peek() == std::char_traits<char>::eof() && in_.eof() && !in_.bad()) {
-    return std::nullopt;
-  }
-  if (!ReadSizedMessage(&in_, &event) || (!event.has_snapshot() && !event.has_incremental())) {
+  std::string header(4, '\0');
+  if (!in_.read(header.data(), static_cast<std::streamsize>(header.size()))) {
     failed_ = true;
     return std::nullopt;
   }
+  const uint32_t size = Size(header);
+  if (size == 0 && !legacy_) {
+    std::string tail(12, '\0');
+    verified_ = in_.read(tail.data(), static_cast<std::streamsize>(tail.size())) &&
+                header + tail == Footer(count_, crc_) &&
+                in_.peek() == std::char_traits<char>::eof() && in_.eof() && !in_.bad();
+    failed_ = !verified_;
+    return std::nullopt;
+  }
+  if (size == 0 || size > kMaxRecordBytes) {
+    failed_ = true;
+    return std::nullopt;
+  }
+  std::string payload(size, '\0');
+  mdd::RecordedEvent event;
+  if (!in_.read(payload.data(), size) || !event.ParseFromString(payload) ||
+      (!event.has_snapshot() && !event.has_incremental())) {
+    failed_ = true;
+    return std::nullopt;
+  }
+  crc_ = Extend(Extend(crc_, header), payload);
+  ++count_;
   return event;
 }
 

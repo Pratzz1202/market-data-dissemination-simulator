@@ -231,6 +231,10 @@ bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
     }
   }
 
+  if (options->queue_limit_per_instrument == 0) {
+    if (error != nullptr) *error = "queue limit must be positive";
+    return false;
+  }
   if (options->config_path.empty()) {
     if (error != nullptr) {
       *error = "--config is required";
@@ -329,8 +333,12 @@ int main(int argc, char** argv) {
   }
 
   mdd::common::Logger::Instance().Log("server_shutdown_requested", {});
-  service.StopSimulation();
+  const bool recorded = service.StopSimulation();
   health_server.Stop();
-  server->Shutdown();
+  server->Shutdown(std::chrono::system_clock::now() + std::chrono::seconds(2));
+  if (!recorded) {
+    std::cerr << "error: failed to finalize recording\n";
+    return 1;
+  }
   return 0;
 }

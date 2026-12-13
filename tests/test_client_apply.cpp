@@ -72,6 +72,28 @@ int TestDuplicateDetection() {
   return 0;
 }
 
+int TestWatermarkAndReconnect() {
+  mdd::client::ApplyEngine engine;
+  mdd::Watermark mark;
+  mark.set_instrument_id("X");
+  mark.set_seq(11);
+  using Decision = mdd::client::ApplyDecision;
+  CHECK(engine.OnWatermark(mark).decision == Decision::kIgnored);
+  engine.SetSubscribed("X", 10);
+  CHECK(engine.OnWatermark(mark).decision == Decision::kNeedResync);
+  CHECK(engine.OnSnapshot(BuildSnapshot("X", 10)));
+  CHECK(!engine.OnSnapshot(BuildSnapshot("X", 9)));
+  CHECK(engine.OnWatermark(mark).expected_prev == 10);
+  CHECK(engine.BeginResync("X"));
+  CHECK(engine.OnWatermark(mark).decision == Decision::kIgnored);
+  CHECK(engine.OnSnapshot(BuildSnapshot("X", 11)));
+  CHECK(engine.OnWatermark(mark).decision == Decision::kIgnored);
+  engine.OnDisconnect();
+  CHECK(!engine.GetState("X")->has_seq);
+  CHECK(engine.OnSnapshot(BuildSnapshot("X", 1)));
+  return 0;
+}
+
 int TestAtomicRecovery() {
   using mdd::client::ApplyDecision;
   mdd::client::ApplyEngine engine;
@@ -107,6 +129,7 @@ int TestAtomicRecovery() {
 }  // namespace
 
 int main() {
+  if (TestWatermarkAndReconnect() != 0) return 1;
   if (TestAtomicRecovery() != 0) return 1;
   if (TestHappyPath() != 0) return 1;
   if (TestGapDetection() != 0) return 1;

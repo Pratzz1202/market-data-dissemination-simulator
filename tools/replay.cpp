@@ -112,6 +112,22 @@ int main(int argc, char** argv) {
         asks.push_back(mdd::server::Level{level.price(), level.size()});
       }
 
+      if (state.has_seq && snapshot.snapshot_seq() == state.last_seq) {
+        const auto matches = [](const auto& levels, const auto& expected) {
+          if (levels.size() != expected.size()) return false;
+          size_t i = 0;
+          for (const auto& [price, size] : levels) {
+            if (price != expected[i].price || size != expected[i].size) return false;
+            ++i;
+          }
+          return true;
+        };
+        if (!matches(state.book.Bids(), bids) || !matches(state.book.Asks(), asks)) {
+          std::cerr << "snapshot disagrees with reconstructed book at sequence " << state.last_seq
+                    << "\n";
+          ++total_apply_errors;
+        }
+      }
       state.book.Replace(bids, asks);
       state.has_seq = true;
       state.last_seq = snapshot.snapshot_seq();
@@ -156,6 +172,11 @@ int main(int argc, char** argv) {
     std::cerr << "error: empty, corrupt or truncated recording after " << total_events
               << " complete events\n";
     return 2;
+  }
+
+  if (!reader.Verified()) {
+    std::cerr << "legacy recording: no final count or checksum, completeness unknown\n";
+    if (options.strict) return 2;
   }
 
   // Final-state integrity: every replayed book must contain only positive
