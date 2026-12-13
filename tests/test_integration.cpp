@@ -101,6 +101,27 @@ std::unique_ptr<mdd::client::ClientSession> MakeClient(
   return std::make_unique<mdd::client::ClientSession>(options);
 }
 
+int CheckBook(const mdd::Snapshot& server_snapshot, const mdd::client::InstrumentState& state) {
+  CHECK(state.has_seq);
+  CHECK(state.last_seq == server_snapshot.snapshot_seq());
+  const size_t probe_depth = static_cast<size_t>(server_snapshot.bids_size()) +
+                             static_cast<size_t>(server_snapshot.asks_size()) + 16;
+  const auto client_bids = state.book.TopBids(probe_depth);
+  const auto client_asks = state.book.TopAsks(probe_depth);
+
+  CHECK(static_cast<int>(client_bids.size()) == server_snapshot.bids_size());
+  CHECK(static_cast<int>(client_asks.size()) == server_snapshot.asks_size());
+  for (int i = 0; i < server_snapshot.bids_size(); ++i) {
+    CHECK(client_bids[static_cast<size_t>(i)].price == server_snapshot.bids(i).price());
+    CHECK(client_bids[static_cast<size_t>(i)].size == server_snapshot.bids(i).size());
+  }
+  for (int i = 0; i < server_snapshot.asks_size(); ++i) {
+    CHECK(client_asks[static_cast<size_t>(i)].price == server_snapshot.asks(i).price());
+    CHECK(client_asks[static_cast<size_t>(i)].size == server_snapshot.asks(i).size());
+  }
+  return 0;
+}
+
 int TestSubscribeSnapshotIncrementalOverGrpc() {
   mdd::server::ServiceOptions service_options;
   InProcessServerHarness harness(BuildConfig(1200), 42, service_options);
@@ -124,14 +145,14 @@ int TestSubscribeSnapshotIncrementalOverGrpc() {
       },
       std::chrono::milliseconds(4000));
 
+  const auto state = client->GetInstrumentState("BTC-USD");
   client->Stop();
 
   CHECK(ok);
   CHECK(errors.load() == 0);
-
-  const auto state = client->GetInstrumentState("BTC-USD");
-  CHECK(state.has_value());
+  CHECK(state.has_value() && state->has_seq);
   CHECK(state->book.Validate());
+  CHECK(!client->GetInstrumentState("BTC-USD")->has_seq);
 
   return 0;
 }
@@ -150,26 +171,43 @@ int TestGapInjectionAndResyncOverGrpc() {
 
   std::atomic<uint64_t> resyncs{0};
   mdd::client::ClientSessionCallbacks callbacks;
-  std::atomic<uint64_t> reset_seq{0};
-  std::atomic<bool> resumed{false};
+  // Replay the same source without drops. The receive thread checks both
+  // sides at each recovery and again after the first contiguous delta.
+  mdd::server::Simulator reference(BuildConfig(1200), 99);
+  uint64_t reset_seq = 0;
+  std::atomic<int> resumed{0};
+  int mismatches = 0;
+  const auto compare = [&](uint64_t sequence) {
+    while (reference.CurrentSeq("BTC-USD") < sequence) reference.GenerateIncremental("BTC-USD");
+    const auto expected = reference.BuildSnapshot("BTC-USD", 0, false, "REFERENCE");
+    const auto state = client->GetInstrumentState("BTC-USD");
+    if (!state || CheckBook(expected, *state)) ++mismatches;
+  };
   callbacks.on_resync_requested = [&](const std::string&) { resyncs.fetch_add(1); };
   callbacks.on_snapshot = [&](const mdd::Snapshot& s) {
-    if (s.is_reset()) reset_seq.store(s.snapshot_seq());
+    if (!s.is_reset()) return;
+    reset_seq = s.snapshot_seq();
+    compare(reset_seq);
   };
   callbacks.on_incremental_msg = [&](const mdd::Incremental& inc) {
-    if (reset_seq.load() && inc.prev_seq() == reset_seq.load()) resumed.store(true);
+    if (reset_seq && inc.prev_seq() == reset_seq) {
+      compare(inc.seq());
+      ++resumed;
+      reset_seq = 0;
+    }
   };
   client->SetCallbacks(std::move(callbacks));
 
   client->Start();
   client->Subscribe("BTC-USD", 10);
 
-  const bool ok = WaitUntil([&] { return resumed.load(); }, std::chrono::milliseconds(5000));
+  const bool ok = WaitUntil([&] { return resumed.load() >= 5; }, std::chrono::milliseconds(5000));
 
   client->Stop();
 
   CHECK(ok);
-  CHECK(resyncs.load() > 0);
+  CHECK(resyncs.load() >= 5);
+  CHECK(mismatches == 0);
 
   return 0;
 }
@@ -344,22 +382,7 @@ int TestClientBookMatchesServerBook() {
   const auto state = engine.GetState("BTC-USD");
   CHECK(state.has_value());
 
-  const size_t probe_depth = static_cast<size_t>(server_snapshot.bids_size()) +
-                             static_cast<size_t>(server_snapshot.asks_size()) + 16;
-  const auto client_bids = state->book.TopBids(probe_depth);
-  const auto client_asks = state->book.TopAsks(probe_depth);
-
-  CHECK(static_cast<int>(client_bids.size()) == server_snapshot.bids_size());
-  CHECK(static_cast<int>(client_asks.size()) == server_snapshot.asks_size());
-  for (int i = 0; i < server_snapshot.bids_size(); ++i) {
-    CHECK(client_bids[static_cast<size_t>(i)].price == server_snapshot.bids(i).price());
-    CHECK(client_bids[static_cast<size_t>(i)].size == server_snapshot.bids(i).size());
-  }
-  for (int i = 0; i < server_snapshot.asks_size(); ++i) {
-    CHECK(client_asks[static_cast<size_t>(i)].price == server_snapshot.asks(i).price());
-    CHECK(client_asks[static_cast<size_t>(i)].size == server_snapshot.asks(i).size());
-  }
-  return 0;
+  return CheckBook(server_snapshot, state.value());
 }
 
 int TestResyncWithoutSubscription() {
