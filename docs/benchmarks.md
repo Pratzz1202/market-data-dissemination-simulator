@@ -1,85 +1,88 @@
-# Benchmarks
+# How much freshness does a shorter queue buy?
 
-These historical runs predate the change to midpoint-based quote generation. Use the commands below to measure the current build.
-
-## Environment
-
-- Date: 2026-07-25
-- Hardware: Apple M3, 8 cores, 8 GB RAM
-- OS: macOS 26.4.1
-- Compiler: Apple clang 21.0.0, CMake default `Release` (`-O3`)
-- Mode: in-process gRPC (`--inprocess_config`) using `mdd_loadtest`
-- One run per scenario (numbers are indicative, not statistically robust)
-
-## Methodology
-
-- A 1 s warmup precedes every measurement window (`--warmup_sec`, default 1).
-  Connection setup, initial snapshots, and subscribe churn are excluded from
-  every reported number.
-- Latency is `client_receive_ns - server_timestamp_ns` per applied
-  incremental, sampled into per-session buffers (no shared lock on the
-  measurement path). Both timestamps come from the same host clock because the
-  benchmark runs in-process; cross-host runs would include clock offset.
-- Server counters are reported as deltas across the measurement window.
-- Percentiles use the nearest-rank method.
-- Hot-path logging is disabled at the log-level check (not merely redirected),
-  so formatting costs are absent from the measured path.
-
-Caveats worth knowing before quoting these numbers:
-
-- `delivered_incrementals_per_sec` sums across all clients. Fan-out at 100
-  clients x 1k updates/sec is 100k deliveries/sec, not 100k unique updates.
-- In-process mode runs every client session (2 threads each), every server
-  stream (2 threads each), and all simulator threads in one process. Past
-  ~20 threads on 8 cores, tail latencies are dominated by scheduling, which
-  is representative of an oversubscribed host, not of network fabric.
-- The multi-instrument scenario intentionally targets 500k deliveries/sec
-  (100 instruments x 500/s x 10 clients), far past what the host sustains,
-  to exercise the backpressure drop + reset-snapshot recovery path.
-
-## Scenarios and commands
-
-```bash
-# 1. Baseline: 1 instrument, 1 client, 10k updates/sec
-./build/mdd_loadtest --inprocess_config docs/bench_configs/baseline_1x1_10k.json \
-  --clients 1 --duration_sec 8
-
-# 2. Fan-out: 1 instrument, 100 clients, 1k updates/sec
-./build/mdd_loadtest --inprocess_config docs/bench_configs/fanout_1x100_1k.json \
-  --clients 100 --duration_sec 8
-
-# 3. Multi-instrument: 100 synthetic instruments, 10 clients, 500 updates/sec each
-./build/mdd_loadtest --inprocess_config docs/bench_configs/multi_template_500.json \
-  --synthetic_instruments 100 --clients 10 --duration_sec 6
-
-# 4. Slow-client stress: artificial 5 ms consumer delay
-./build/mdd_loadtest --inprocess_config docs/bench_configs/fanout_1x100_1k.json \
-  --clients 10 --duration_sec 8 --incremental_processing_delay_ms 5
-
-# 5. Loss simulation: server drops every 50th incremental before publish
-./build/mdd_loadtest --inprocess_config docs/bench_configs/fanout_1x100_1k.json \
-  --clients 10 --duration_sec 8 --drop_every_n 50
-```
+One client delayed each incremental by 5 ms while three kept reading.
+Reducing the per-instrument queue limit from 256 to 4 lowered the delayed
+reader's mean book age in all five comparisons. It also increased the
+number of applied snapshots from a median of 10 to 436 in three seconds.
+A consumer that needs every event would still miss most transitions.
 
 ## Results
 
-| Scenario | Clients | Instruments | Delivered inc/s | p50 | p99 | p999 | Resyncs | Drops | Notes |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| Baseline (10k target) | 1 | 1 | 10,000 | 9 µs | 27 µs | 1.9 ms | 0 | 0 | Stable, no recovery activity |
-| Fan-out (1k x 100 clients) | 100 | 1 | 99,997 | 488 µs | 4.2 ms | 20 ms | 0 | 0 | Clean startup, no recovery activity |
-| Multi-instrument (500 x 100) | 10 | 100 | 129,163 | 267 ms | 503 ms | 513 ms | 0 | 8,633 | Deliberate saturation; reset snapshots recover without client resyncs |
-| Slow-client (5 ms delay) | 10 | 1 | 1,631 | 140 ms | 266 ms | 269 ms | 0 | 260 | Drop + reset-snapshot policy handles the lag |
-| Loss (`drop_every_n=50`) | 10 | 1 | 9,546 | 138 µs | 2.9 ms | 9.1 ms | 1,600 | 1,600 | Every dropped seq gap-detected and resynced (1600 = 10 clients x 160 drops) |
+Each cell is the median of five runs. Ages and delivery windows are in
+milliseconds. [Raw rows](recovery.csv) include all 25 runs.
 
-Reading the recovery columns: in the loss scenario the drop count equals the
-client resync count equals the server `resyncs_served` delta — each simulated
-loss is detected via `prev_seq` mismatch and repaired with one snapshot. In
-the saturation scenarios recovery happens through server-side reset snapshots
-on dirty queues instead, which is why client resyncs stay at zero.
+| Condition | Client 0 age | Other clients' age | All four applied | p99 delivery window | Snapshot samples |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 0.633 | 0.610 | 99.97% | 0.135 | 0 |
+| Skip every 50th | 0.658 | 0.648 | 95.91% | 0.127 | 240 |
+| Skip every update | 124.964 | 124.974 | 0% | No samples | 48 |
+| Delay client 0, limit 256 | 138.934 | 0.593 | 13.85% | 265.951 | 10 |
+| Delay client 0, limit 4 | 8.294 | 0.603 | 14.66% | 16.644 | 436 |
 
-## History
+- **Periodic loss.** Skipping 2% of source messages cost about 4% of
+  complete deliveries. The next delta exposes the gap and cannot apply.
+  Additional deltas can arrive while a repair is pending.
+- **Complete incremental loss.** The 250 ms sequence checks kept snapshots
+  moving. A client still spent roughly 125 ms on average behind the
+  source in timestamp age. Latency percentiles for delivered incrementals
+  would hide this interval entirely.
+- **Slow reader.** Client 0's mean age ranged from 137.97 to 139.84 ms
+  with 256 slots and 8.26 to 8.37 ms with four. The other readers' medians
+  were similar. These short trials do not establish isolation under all
+  workloads. The additional cost in bytes and CPU remains unmeasured.
 
-Numbers previously published in this file predate the 2026-07 rework and were
-measured on an unoptimized build (no `CMAKE_BUILD_TYPE`) with per-update JSON
-logging inside the publish path and a global latency-collection lock in the
-load tester. They are not comparable and were replaced, not appended to.
+## How the measurements work
+
+[Age of information](https://arxiv.org/pdf/1506.08637) measures the time
+since the newest applied information was generated. The client records
+the server timestamp of each accepted snapshot or update. Between
+applications, age increases by one nanosecond per nanosecond. Integrate
+this line over the window, including silent time after the final update,
+then divide by covered time. A warmup observation can establish the
+initial state. Time without a baseline is reported separately. The study
+rejects runs with any uncovered time. For each run, the other clients'
+age is the median of their three time averages.
+
+[Jasper, section 6](https://arxiv.org/pdf/2402.09527) measures the time
+between the first and last receiver of a message. We measure that
+difference at the client callbacks after applying the same sequence.
+Only sequences applied by all clients enter the nearest-rank percentiles.
+The [DBO paper](https://www.microsoft.com/en-us/research/wp-content/uploads/prod/2023/09/sigcomm23-final811.pdf)
+also considers how a participant responds. This experiment measures
+outbound delivery only. It has no order entry or response-time model.
+
+The denominator is the change in the server's sequence counter across
+the window. Count an incremental once as complete, partial or unseen,
+according to how many clients applied it inside the window. A snapshot
+never fills gaps in this count. Sequences near a boundary can arrive
+outside the window. These are coverage numbers, not permanent loss rates.
+The counters and timestamps are sampled in adjacent operations and can
+differ by a few messages.
+
+[Tyler Treat's discussion of messaging benchmarks](https://bravenewgeek.com/benchmarking-message-queue-latency/)
+explains how test load can fall when the system slows down. Here the
+source schedules ticks independently of client responses. If delayed,
+it can catch up in bursts. The study records actual generated counts.
+Instrumentation stores per-client traces until shutdown. Trace memory
+grows with run length and event rate.
+
+## Reproduce
+
+Build as in the [README](../README.md), then run from the repository root.
+
+```sh
+python3 tools/recovery_study.py > build/trials.csv
+```
+
+The [script](../tools/recovery_study.py) rotates five conditions through
+five starting positions. Each trial starts a fresh server, uses seed 123,
+warms up for one second and measures three seconds. The [source](bench_configs/fanout_1x100_1k.json)
+targets 1,000 updates per second for one symbol with 40 initial levels
+per side. The delay applies to incrementals only. All clients share an
+in-process gRPC channel. Host scheduling and buffering affect results.
+
+Measured on ARM64 macOS 26.4.1, Apple Clang 21, Release, gRPC 1.80.0
+and Protobuf 34.1. The [measurement code](../tools/fanout.h) uses the
+same host clock at both ends. Remote mode cannot enable these metrics.
+Separate-host one-way latencies need independently verified clocks.
+No hardware timestamping, packet multicast or physical link is involved.

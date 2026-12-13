@@ -8,7 +8,7 @@ jobs:
   build-test-linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install dependencies
         run: |
@@ -45,6 +45,10 @@ jobs:
       - name: Benchmark smoke
         run: |
           ./build/mdd_loadtest --inprocess_config ./instruments.json --clients 2 --duration_sec 2
+          ./build/mdd_loadtest --inprocess_config docs/bench_configs/fanout_1x100_1k.json \
+            --clients 2 --duration_sec 2 --drop_every_n 1 --measure_fanout > blackout.txt
+          grep -E '^client_counters delivered=0 resyncs=[1-9][0-9]* errors=0 ' blackout.txt
+          grep -E '^fanout generated=[1-9][0-9]* complete=0 partial=0 unseen=[1-9]' blackout.txt
 
       - name: Record/replay smoke
         run: |
@@ -54,13 +58,18 @@ jobs:
           kill -TERM "$SERVER_PID"
           wait "$SERVER_PID"
           ./build/mdd_replay --record_path /tmp/ci.record --strict
+          truncate -s -16 /tmp/ci.record
+          if ./build/mdd_replay --record_path /tmp/ci.record --strict; then
+            echo "Replay accepted a recording without a footer"
+            exit 1
+          fi
 
   # macOS builds against Homebrew's protobuf/gRPC package configs — the exact
   # setup that a Linux-only pipeline once let rot into an unlinkable state.
   build-test-macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install dependencies
         run: brew install cmake ninja grpc protobuf
@@ -77,7 +86,7 @@ jobs:
   sanitizer-smoke:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install dependencies
         run: |

@@ -1,102 +1,61 @@
-# Protocol
+# Stream and recording contracts
 
-## Service
+[Wire schema](../proto/mdd.proto) · [Server](../server/market_data_service.cpp) ·
+[Client](../client/apply_engine.cpp)
 
-`MarketDataService.Stream(stream ClientMsg) returns (stream ServerMsg)`
+## Stream
 
-One long-lived stream per connection.
+A connection uses one bidirectional `MarketDataService.Stream` RPC.
+Both peers advertise capabilities at schema version 1. A higher client
+version receives `UNSUPPORTED_SCHEMA`. The optional `watermark` field
+is additive. Old peers cannot rely on quiet-period gap detection.
 
-## Versioning and Compatibility
+| Input | Action |
+| --- | --- |
+| Subscribe | Send the full book at sequence S. Requested depth affects display only. |
+| Snapshot | Require ordered, unique prices per side, nonnegative prices and positive sizes. Reject a lower sequence within the subscription. A valid snapshot replaces both sides and clears pending recovery. |
+| Incremental | Require `prev_seq == S` and `seq == S + 1`. Validate every delta before changing any level. |
+| Gap, duplicate, invalid batch or missing baseline | Request one resync. Ignore incrementals while waiting. An invalid replacement snapshot triggers another request. |
+| Watermark | Request a snapshot if the latest generated sequence exceeds S or there is no baseline. A watermark never advances the book. |
+| Unsubscribe | Clear the local book immediately. Purge pending data on the server and acknowledge on the control queue. |
+| Disconnect | Clear books and sequence state. Replay desired subscriptions on reconnect. A restarted server may have lower sequence numbers. |
 
-- Client sends `ClientHello` with:
-  - `schema_version`
-  - `client_build_id`
-  - `capabilities[]`
-- Server responds with `ServerHello`:
-  - `schema_version`
-  - `server_build_id`
-  - `capabilities[]`
+Bids descend and asks ascend. A price level beyond the requested depth
+can become visible after a removal, which is why every baseline includes
+the full book. Errors include `UNKNOWN_INSTRUMENT`, `ALREADY_SUBSCRIBED`,
+`NOT_SUBSCRIBED` and `EMPTY_MESSAGE`. Ping and pong echo a client timestamp.
 
-Compatibility policy:
+The server limits each instrument queue to 256 pending messages by default.
+A pending snapshot occupies one slot. A watermark yields its slot to data.
+The separate control queue holds up to 256 replies. Overflow cancels the
+stream. The client outbound command queue and transport buffers have no
+application-level byte limit. A rapid unsubscribe and resubscribe can still
+encounter in-flight messages because data carries no subscription generation.
 
-- Unknown fields are ignored (protobuf forward compatibility).
-- If client schema is unsupported, server emits `Error(code=UNSUPPORTED_SCHEMA)`.
+## Recordings
 
-## Client Messages
+[Recorder and reader](../common/recording.cpp) · [Replay](../tools/replay.cpp)
 
-- `Subscribe { instrument_id, requested_depth, subscription_id }`
-- `Unsubscribe { instrument_id }`
-- `ResyncRequest { instrument_id, reason, last_seq_seen }`
-- `Ping { client_timestamp_ns }`
+A recording begins with a baseline for each instrument. Events are captured
+before simulated delivery loss, so replay verifies source state. The file
+cannot reconstruct what an individual client received.
 
-## Server Messages
+| Part | Bytes |
+| --- | --- |
+| Header | ASCII `MDD2` |
+| Each event | Little-endian uint32 length followed by a protobuf `RecordedEvent`, at most 64 MiB |
+| Footer | Zero uint32, uint64 event count, uint32 CRC32C, all little-endian |
 
-- `Snapshot { instrument_id, snapshot_seq, bids[], asks[], is_reset, server_timestamp_ns, reason }`
-- `Incremental { instrument_id, seq, prev_seq, updates[], server_timestamp_ns }`
-- `Unsubscribed { instrument_id, reason }`
-- `Error { instrument_id, code, message }`
-- `Pong { client_timestamp_ns, server_timestamp_ns }`
+The checksum covers every encoded length and payload in order. The
+[LevelDB log format](https://github.com/google/leveldb/blob/main/doc/log_format.md)
+uses checksums for individual records. A checksum on a surviving record
+cannot identify a missing whole tail, so this format also requires a footer
+at EOF. A partial recording fails verification even at a frame boundary.
+The checksum detects accidental corruption. It provides no authentication
+or guarantee that data survived a power failure.
 
-## Snapshot Semantics
-
-A snapshot carries the **full book** at sequence `snapshot_seq`. Snapshots
-are never depth-truncated: incrementals address the whole book, so a partial
-snapshot would let the client book silently diverge the moment a remove
-uncovers a level the snapshot never contained (sequence numbers would stay
-valid and no resync would fire). `requested_depth` on `Subscribe` is a
-client-side display preference only.
-
-Bids must be strictly descending and asks strictly ascending. Each level has a nonnegative price and a positive size. Only active subscriptions accept snapshots.
-
-- Replace local book with snapshot levels.
-- Set `last_seq = snapshot_seq`.
-- Clear gap/resync pending state.
-
-## Incremental Semantics
-
-Client may apply incremental only when:
-
-- `prev_seq == last_seq`
-- `seq == last_seq + 1`
-
-Validate all deltas before applying any. Reject unknown sides, unknown operations, negative prices and nonpositive upsert sizes.
-
-- `last_seq = seq`
-
-If mismatch:
-
-- treat as gap/out-of-order/duplicate
-- request one resync per instrument and ignore deltas until the replacement snapshot arrives
-- do not apply incremental
-
-## Unsubscribe Semantics
-
-The client clears state on the local unsubscribe request. A delayed confirmation cannot erase a new subscription. The server rejects resync for inactive subscriptions.
-
-On unsubscribe the client
-
-- marks instrument unsubscribed
-- clears local book and sequence state
-
-## Error Handling
-
-Common server error codes:
-
-- `UNKNOWN_INSTRUMENT`
-- `ALREADY_SUBSCRIBED`
-- `NOT_SUBSCRIBED`
-- `UNSUPPORTED_SCHEMA`
-- `EMPTY_MESSAGE`
-
-## Delivery Guarantees
-
-- Incrementals may be dropped under backpressure (bounded per-instrument
-  queues); the affected instrument recovers via a reset snapshot.
-- Control messages (`Error`, `Pong`, `Unsubscribed`, `ServerHello`) are never
-  dropped by queue bounds.
-
-## Recovery
-
-- Client-triggered: explicit `ResyncRequest`.
-- Server-triggered: unsolicited reset snapshots (simulated reset events and backpressure recovery).
-
+`mdd_replay --strict` requires a verified footer. It fails on sequence
+gaps, invalid data, inconsistent same-sequence snapshots and invalid final
+levels. Crossed final books are counted separately because the simulator
+configuration permits them. Legacy files can be inspected without
+`--strict` and produce a warning about unknown completeness.

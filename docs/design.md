@@ -1,143 +1,83 @@
-# Design
+# How the feed stays consistent
 
-## Overview
+One simulation thread per instrument updates a price-level book. A
+per-instrument lock covers generation, recording, subscriber lookup and
+enqueue. Subscribe and resync take the same lock. Without that ordering,
+a snapshot built at sequence 40 could replace an already queued update 41.
 
-MDD-Sim uses a single gRPC bidirectional stream per client. Server-side
-simulator threads generate per-instrument order book updates, assign strict
-per-instrument sequence numbers, and fan out incrementals to subscribed
-clients. On subscription or resync, the server sends a full-book snapshot
-representing exact state at `snapshot_seq`.
+A client has one bidirectional gRPC stream. Its server writer rotates
+among ready instruments. Each nonempty queue has one entry in the rotation.
+The writer removes a message under the queue mutex and releases it before
+calling gRPC. A blocked write can delay all instruments on that stream.
+Other clients have separate writers.
 
-## Components
+## A dropped final update
 
-- `Simulator`
-  - Deterministic RNG per instrument.
-  - Maintains internal `OrderBook` and per-instrument sequence counter.
-  - Per-instrument mutexes: instruments are independent, so simulator threads
-    never contend with each other.
-  - Generates incrementals and periodic unsolicited reset snapshots.
-- `SubscriptionManager`
-  - Tracks client subscriptions and requested depth.
-- `Publisher`
-  - Routes updates to subscribed clients.
-  - Enforces bounded per-client/per-instrument queues for incrementals;
-    control messages bypass the bound (dropping them would lose errors,
-    pongs, and unsubscribe confirmations).
-  - Backpressure strategy: drop newest incremental, mark dirty, replace the
-    queue with a reset snapshot on the next publish cycle.
-  - Reports per-client lag through a metrics provider sampled at scrape time,
-    keeping the publish hot path free of registry locking.
-- `MarketDataServiceImpl`
-  - Handles client stream commands (subscribe/unsubscribe/resync/ping/hello).
-  - Owns one publish mutex per instrument: snapshot delivery (subscribe,
-    resync) is serialized against incremental fan-out, so a snapshot built at
-    seq S can never race a concurrently generated incremental S+1 out of the
-    queue (that race previously caused a spurious gap+resync right after
-    subscribing).
-  - Integrates simulator, subscriptions, publisher, recorder.
-- `ClientSession`
-  - Manages the long-lived stream with read/write loops.
-  - Automatic reconnect and re-subscribe. The connected flag flips under the
-    same lock that snapshots the desired-subscription set, so a subscribe
-    issued during connection setup is either replayed with the initial set or
-    enqueued — never silently lost.
-  - Callbacks are installed before `Start()` and invoked from the read thread
-    without locking.
-- `ApplyEngine`
-  - Applies snapshots/incrementals.
-  - Validates `prev_seq == last_seq` and `seq == last_seq + 1`.
-  - Triggers resync on gaps, out-of-order, duplicates, or apply failures.
+Suppose the client has sequence 40. The simulator generates 41, suppresses
+its publication, then has no new price change. Checking only the predecessor
+of the next delta cannot reveal the gap.
 
-## Snapshot depth
+```mermaid
+sequenceDiagram
+  participant S as Simulator
+  participant Q as Publisher
+  participant C as Client
+  S->>Q: Snapshot at 40
+  Q->>C: Install book at 40
+  S->>S: Generate and record 41, suppress update
+  S->>Q: Watermark 41
+  Q->>C: Watermark 41
+  C->>S: Resync, last applied 40
+  S->>Q: Replace pending data with snapshot at 41
+  Q->>C: Install book at 41
+```
 
-Snapshots always carry the full book. A depth-truncated snapshot combined
-with full-book incrementals silently desyncs clients: when a remove uncovers
-a level the snapshot never contained, the client's top-of-book diverges from
-the server's while sequence numbers remain perfectly valid, so no resync
-ever fires. `requested_depth` is retained as a client display preference
-only, and the config field `publish_depth` no longer truncates protocol
-snapshots either — it serves as the default for `levels_per_side`
-(`2 * publish_depth` when unset) and as a display-depth hint. The
-`TestClientBookMatchesServerBook` integration test locks this in.
+[Nasdaq MoldUDP64](https://nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/moldudp64.pdf)
+uses heartbeats to expose loss when activity is low. Here the watermark
+carries the **last generated** sequence for one instrument. It travels on
+the same ordered stream. The simulator checks every 250 ms, including
+between ticks of slower instruments. Four checks per second are a study
+setting. They put the expected age near 125 ms during sustained loss if
+repairs are immediate and evenly spaced.
 
-## Data flow
+A watermark waits for an empty instrument queue, skipping a check if
+data is pending. A later incremental can replace a pending watermark
+because its predecessor also signals a gap. The timer cannot detect a
+stalled simulator or a blocked transport. There is no recovery deadline.
 
-1. The instrument thread takes the instrument's publish lock, generates an
-   update, applies it to the server book, and assigns `(prev_seq, seq)`.
-2. The incremental is recorded (if recording), then fanned out to
-   subscriber queues.
-3. Slow clients overflow their queue: the incremental is dropped for them and
-   the queue marked dirty.
-4. On the next cycle a dirty queue is cleared and replaced with a reset
-   snapshot; the client resumes from `snapshot_seq`.
-5. The client apply engine reconstructs the book; on any sequence mismatch it
-   requests a resync and the server answers with a full snapshot.
+## What to discard
 
-## Correctness model
+[Costa, Codreanu and Ephremides](https://arxiv.org/pdf/1506.08637)
+study replacing waiting status updates with fresher ones. An order book
+delta depends on earlier deltas. Keeping only the last one could silently
+lose an update at a different price. On overflow the publisher instead
+builds a full snapshot immediately, reuses it for affected clients in that
+publish cycle and replaces only their pending data for that instrument.
+No additional tick is required. A message already in a gRPC write cannot
+be recalled.
 
-- Snapshot replaces the local book and sets `last_seq = snapshot_seq`.
-- An incremental applies iff `prev_seq == last_seq` and `seq == last_seq + 1`.
-- Any mismatch forces a resync; the incremental is rejected.
-- Per-instrument sequence monotonicity is guaranteed by the per-instrument
-  simulator lock and counter; cross-instrument ordering is not defined.
+[CME's recovery procedure](https://cmegroupclientsite.atlassian.net/wiki/spaces/EPICSANDBOX/pages/457672425/MDP%2B3.0%2B-%2BMBP%2Band%2BMBOFD%2BMarket%2BRecovery)
+relates a recovery snapshot to the incremental sequence it covers.
+Here the server serializes the handoff on one stream. Real multicast
+recovery can require caching updates from a separate channel.
 
-## Reconnect semantics
+## What the counters mean
 
-- The client reconnects automatically when the stream ends, re-sends `Hello`
-  and all desired subscriptions, and clears any outbound messages queued for
-  the previous stream (the desired set already covers them).
-- The server treats a reconnect as a fresh stream and sends snapshots as part
-  of the subscribe flow. Policy: snapshot-on-reconnect, no delta catch-up
-  ring buffer.
+| Measurement | Counted when |
+| --- | --- |
+| Simulated loss | A generated incremental is withheld from one subscribed client |
+| Backpressure drop | An incoming incremental finds a full queue |
+| Superseded | A snapshot removes an earlier queued incremental |
+| Resync served | A requested replacement snapshot enters a client queue |
+| Applied | A client validates and commits a message to its local book |
 
-## Backpressure policy
+A server enqueue is not a receipt. [gRPC flow control](https://grpc.io/docs/guides/flow-control/)
+allows buffering after a write. Count-based limits also leave memory
+dependent on book depth, active subscriptions and transport buffers.
 
-- Queue bound per `(client, instrument)`, incrementals only.
-- Overflow: drop the incoming incremental (drop-newest), mark dirty.
-- Recovery: enqueue a reset snapshot (replacing the stale queue), clear the
-  dirty flag, skip incrementals for that instrument until the snapshot is
-  queued.
-- Control messages are exempt from the bound; they are rare, small, and
-  losing them breaks protocol bookkeeping rather than saving memory.
-
-This bounds memory and yields deterministic recovery semantics.
-
-## Record/replay
-
-- `Recorder` writes a length-prefixed (little-endian, portable) stream of
-  protobuf `RecordedEvent`.
-- Recording starts with a baseline snapshot per instrument, so a fresh
-  recording replays without an artificial leading gap.
-- The record stream captures generated truth: `--drop_every_n` suppresses
-  publishing, not recording, so strict replay stays gap-free while clients
-  exercise the resync path.
-- `mdd_replay` re-applies events, verifies `prev_seq` continuity, and
-  validates final book integrity; `--strict` exits non-zero on violations.
-- Determinism comes from the fixed seed + deterministic update logic
-  (`test_replay_determinism` verifies identical streams for identical seeds).
-
-## Observability
-
-Structured JSON-lines logs (control characters escaped). Levels: `info` for
-lifecycle/protocol events, `debug` for per-update events (`incremental_sent`,
-`incremental_applied`, `backpressure_drop`). The debug level is checked
-before any formatting work, so the publish path pays nothing when disabled
-(server default). Event names:
-
-- lifecycle: `server_start`, `client_connected`, `client_disconnected`
-- protocol: `subscribe`, `snapshot_sent`, `resync_served`
-- resilience: `gap_detected`, `resync_requested`, `loss_simulation_drop`
-- diagnostics: `simulation_error`
-- debug: `incremental_sent`, `incremental_applied`, `backpressure_drop`
-
-Metrics (Prometheus text on `/metrics`, `mdd_` prefix): connected clients,
-snapshot/incremental counters, resyncs, backpressure and simulated-loss
-drops, scrape-windowed incremental rate, and per-client lag sampled at
-scrape time.
-
-## Operational behavior
-
-- Graceful shutdown: signal -> stop simulator threads -> shutdown gRPC server.
-- Config validation rejects malformed instrument settings early (missing
-  required fields, non-positive tick/price, negative volatility, duplicate
-  instrument ids).
+[Aquilina, Budish and O'Neill](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=3636323)
+use exchange messages to observe failed actions that book data omits.
+The analogous measurement issue here is that a final book conceals
+missed transitions. The [study](benchmarks.md) counts generated sequences
+even when no client applies them. It cannot infer trading races, fills
+or economic advantage from synthetic quote traffic.

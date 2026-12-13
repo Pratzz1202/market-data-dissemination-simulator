@@ -1,0 +1,72 @@
+"""Run the single-symbol in-process recovery study. Write one CSV row per trial."""
+
+import argparse
+import csv
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+# Name, pending messages per instrument, drop every Nth update, delay on client 0.
+CASES = [
+    ("baseline", 256, 0, 0),
+    ("periodic_loss", 256, 50, 0),
+    ("blackout", 256, 1, 0),
+    ("slow_256", 256, 0, 5),
+    ("slow_4", 4, 0, 5),
+]
+
+
+def trial(binary, case, run):
+    name, limit, drop, delay = case
+    cmd = [binary, "--inprocess_config", ROOT / "docs/bench_configs/fanout_1x100_1k.json",
+           "--measure_fanout", "--clients", "4", "--warmup_sec", "1", "--duration_sec", "3",
+           "--queue_limit_per_instrument", str(limit), "--drop_every_n", str(drop),
+           "--incremental_processing_delay_ms", str(delay), "--slow_clients", "1" if delay else "0"]
+    output = subprocess.check_output(cmd, text=True, timeout=30)
+    fields = {}
+    ages = []
+    for line in output.splitlines():
+        key, *tokens = line.split()
+        values = dict(t.split("=", 1) for t in tokens if "=" in t)
+        if key == "book_age_ns":
+            if int(values["unavailable_ns"]):
+                raise ValueError(f"missing initial state or disconnect in {name}")
+            ages.append(int(values["mean"]))
+        fields[key] = values
+
+    coverage = fields["fanout"]
+    counters = fields["client_counters"]
+    server = fields["server_counters_delta"]
+    width = fields["delivery_window_ns"]
+    if (len(ages) != 4 or int(counters["errors"]) or int(counters["peak_connected"]) != 4
+            or int(coverage["complete"]) != int(width["samples"])
+            or int(coverage["generated"]) != sum(int(coverage[k]) for k in ("complete", "partial", "unseen"))):
+        raise ValueError(f"inconsistent {name} trial\n{output}")
+    if name == "blackout" and (int(counters["delivered"]) or not int(counters["resyncs"])):
+        raise ValueError("blackout did not exercise recovery")
+    return dict(run=run, case=name, queue=limit, drop_every_n=drop, client0_delay_ms=delay,
+                **coverage, client0_age_ns=ages[0], other_median_age_ns=statistics.median(ages[1:]),
+                window_p99_ns=width.get("p99", ""), snapshot_samples=fields["snapshot_latency_ns"]["samples"],
+                **counters, **server)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, default=ROOT / "build/mdd_loadtest")
+    args = parser.parse_args()
+    writer = None
+    for i in range(len(CASES)):
+        # Each case occupies each position once.
+        for case in CASES[i:] + CASES[:i]:
+            row = trial(args.binary.resolve(), case, i + 1)
+            if writer is None:
+                writer = csv.DictWriter(sys.stdout, fieldnames=row, lineterminator="\n")
+                writer.writeheader()
+            writer.writerow(row)
+            sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

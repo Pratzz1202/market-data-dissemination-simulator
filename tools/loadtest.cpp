@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +27,7 @@
 #include "common/parse.h"
 #include "server/instrument_config.h"
 #include "server/market_data_service.h"
+#include "tools/fanout.h"
 
 namespace {
 
@@ -35,6 +37,8 @@ struct CliOptions {
   uint32_t clients = 10;
   uint32_t duration_sec = 30;
   uint32_t warmup_sec = 1;
+  std::optional<uint32_t> slow_clients;
+  bool measure_fanout = false;
   uint32_t depth = 10;
   uint32_t incremental_processing_delay_ms = 0;
   std::vector<std::string> instruments;
@@ -183,6 +187,12 @@ bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
       if (!next_number(&options->depth)) return false;
     } else if (arg == "--incremental_processing_delay_ms") {
       if (!next_number(&options->incremental_processing_delay_ms)) return false;
+    } else if (arg == "--slow_clients") {
+      uint32_t n = 0;
+      if (!next_number(&n)) return false;
+      options->slow_clients = n;
+    } else if (arg == "--measure_fanout") {
+      options->measure_fanout = true;
     } else if (arg == "--instrument") {
       const char* value = next();
       if (value == nullptr) return false;
@@ -212,6 +222,12 @@ bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
     }
   }
 
+  if (!options->clients || !options->queue_limit_per_instrument ||
+      options->slow_clients.value_or(0) > options->clients) {
+    if (error)
+      *error = "clients and queue limit must be positive, slow_clients cannot exceed clients";
+    return false;
+  }
   if (options->duration_sec == 0) {
     if (error != nullptr) {
       *error = "--duration_sec must be > 0";
@@ -237,21 +253,24 @@ bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
 }
 
 void PrintUsage() {
-  std::cerr << "Usage: mdd_loadtest [--host <host:port> | --inprocess_config <path>] "
-            << "[options]\n"
-            << "  --instrument <id>   repeatable, optional with --inprocess_config\n"
-            << "  --synthetic_instruments <n>   replicate first config instrument n times\n"
-            << "  --server_metrics_endpoint <http://host:port/metrics>\n"
-            << "  --clients <n>\n"
-            << "  --duration_sec <n>   measurement window (after warmup)\n"
-            << "  --warmup_sec <n>     excluded from all measurements (default 1)\n"
-            << "  --depth <n>\n"
-            << "  --incremental_processing_delay_ms <ms>\n"
-            << "  --seed <n>\n"
-            << "  --drop_every_n <n>\n"
-            << "  --queue_limit_per_instrument <n>\n"
-            << "  --verbose_logs\n"
-            << "  --help\n";
+  std::cerr
+      << "Usage: mdd_loadtest [--host <host:port> | --inprocess_config <path>] "
+      << "[options]\n"
+      << "  --instrument <id>   repeatable, optional with --inprocess_config\n"
+      << "  --synthetic_instruments <n>   replicate first config instrument n times\n"
+      << "  --server_metrics_endpoint <http://host:port/metrics>\n"
+      << "  --clients <n>\n"
+      << "  --duration_sec <n>   measurement window (after warmup)\n"
+      << "  --warmup_sec <n>     excluded from all measurements (default 1)\n"
+      << "  --depth <n>\n"
+      << "  --incremental_processing_delay_ms <ms>\n"
+      << "  --slow_clients <n>  delay only the first n clients (default all)\n"
+      << "  --measure_fanout    measure book age and delivery windows for one in-process symbol\n"
+      << "  --seed <n>\n"
+      << "  --drop_every_n <n>\n"
+      << "  --queue_limit_per_instrument <n>\n"
+      << "  --verbose_logs\n"
+      << "  --help\n";
 }
 
 struct HttpEndpoint {
@@ -437,6 +456,9 @@ std::optional<mdd::common::MetricsSnapshot> FetchMetricsSnapshotFromEndpoint(
   if (const auto v = ParsePrometheusValue(metrics_text, "mdd_resyncs_total")) {
     snapshot.total_resyncs = *v;
   }
+  if (const auto v = ParsePrometheusValue(metrics_text, "mdd_superseded_total")) {
+    snapshot.total_superseded = *v;
+  }
   if (const auto v = ParsePrometheusValue(metrics_text, "mdd_backpressure_drops_total")) {
     snapshot.total_backpressure_drops = *v;
   }
@@ -459,7 +481,7 @@ struct LatencySummary {
   size_t samples = 0;
 };
 
-// Sorts in place; percentiles use the nearest-rank method on (n - 1).
+// Sorts in place; percentiles use the nearest-rank method.
 LatencySummary Summarize(std::vector<uint64_t>* values) {
   LatencySummary summary;
   summary.samples = values->size();
@@ -468,7 +490,7 @@ LatencySummary Summarize(std::vector<uint64_t>* values) {
   }
   std::sort(values->begin(), values->end());
   const auto at = [&](double pct) {
-    return (*values)[static_cast<size_t>(pct * static_cast<double>(values->size() - 1))];
+    return (*values)[static_cast<size_t>(std::ceil(pct * static_cast<double>(values->size()))) - 1];
   };
   summary.p50 = at(0.50);
   summary.p99 = at(0.99);
@@ -486,9 +508,37 @@ void UpdatePeak(std::atomic<uint64_t>* peak, uint64_t value) {
 // after Stop() joins that thread, so no lock is needed and the measurement
 // path never contends across clients.
 struct SessionStats {
+  std::vector<mdd::bench::Observation> trace;
   std::vector<uint64_t> incremental_latencies_ns;
   std::vector<uint64_t> snapshot_latencies_ns;
 };
+
+void PrintLatency(const char* name, std::vector<uint64_t>* values) {
+  const auto s = Summarize(values);
+  std::cout << name << " samples=" << s.samples;
+  if (s.samples) std::cout << " p50=" << s.p50 << " p99=" << s.p99 << " p999=" << s.p999;
+  std::cout << "\n";
+}
+
+void PrintFanout(const std::vector<SessionStats>& stats, uint64_t begin, uint64_t end,
+                 uint64_t initial_seq, uint64_t final_seq) {
+  mdd::bench::Fanout result(begin, end, initial_seq, final_seq);
+  for (size_t i = 0; i < stats.size(); ++i) {
+    const auto age = result.AddClient(stats[i].trace);
+    std::cout << "book_age_ns client=" << i << " covered_ns=" << age.covered_ns
+              << " unavailable_ns=" << (end - begin - age.covered_ns);
+    if (age.covered_ns)
+      std::cout << " mean="
+                << static_cast<uint64_t>(age.area / static_cast<long double>(age.covered_ns))
+                << " peak=" << age.peak_ns;
+    std::cout << "\n";
+  }
+  auto spans = result.CompleteWindows();
+  std::cout << "fanout generated=" << result.Generated() << " complete=" << spans.size()
+            << " partial=" << result.Seen() - spans.size()
+            << " unseen=" << result.Generated() - result.Seen() << "\n";
+  PrintLatency("delivery_window_ns", &spans);
+}
 
 }  // namespace
 
@@ -529,6 +579,14 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  if (options.measure_fanout && (!inprocess.service || options.instruments.size() != 1)) {
+    std::cerr << "error: --measure_fanout requires one in-process instrument\n";
+    return 1;
+  }
+  const auto source_seq = [&] {
+    return options.measure_fanout ? inprocess.service->CurrentSeq(options.instruments.front()) : 0;
+  };
+
   std::atomic<bool> collecting{false};
   std::atomic<uint64_t> incrementals{0};
   std::atomic<uint64_t> resyncs{0};
@@ -546,7 +604,8 @@ int main(int argc, char** argv) {
     client_options.auto_reconnect = true;
     client_options.reconnect_delay_ms = 500;
     client_options.verbose = options.verbose_logs;
-    client_options.incremental_processing_delay_ms = options.incremental_processing_delay_ms;
+    if (i < options.slow_clients.value_or(options.clients))
+      client_options.incremental_processing_delay_ms = options.incremental_processing_delay_ms;
     if (inprocess.channel != nullptr) {
       client_options.channel_override = inprocess.channel;
       client_options.target = "inprocess";
@@ -575,7 +634,18 @@ int main(int argc, char** argv) {
       const uint64_t current = connected.fetch_add(1) + 1;
       UpdatePeak(&peak_connected, current);
     };
-    callbacks.on_disconnected = [&] { connected.fetch_sub(1); };
+    callbacks.on_disconnected = [&, stats] {
+      connected.fetch_sub(1);
+      if (options.measure_fanout) stats->trace.push_back({mdd::common::NowNs(), 0, 0});
+    };
+    if (options.measure_fanout) {
+      callbacks.on_incremental_msg = [stats](const mdd::Incremental& msg) {
+        stats->trace.push_back({mdd::common::NowNs(), msg.server_timestamp_ns(), msg.seq()});
+      };
+      callbacks.on_snapshot = [stats](const mdd::Snapshot& msg) {
+        stats->trace.push_back({mdd::common::NowNs(), msg.server_timestamp_ns(), 0});
+      };
+    }
     callbacks.on_incremental_latency_ns = [&collecting, stats](uint64_t ns) {
       if (collecting.load(std::memory_order_relaxed)) {
         stats->incremental_latencies_ns.push_back(ns);
@@ -613,11 +683,15 @@ int main(int argc, char** argv) {
     }
   }
 
+  const auto initial_seq = source_seq();
+  const auto begin_ns = mdd::common::NowNs();
   collecting.store(true);
   const auto start = std::chrono::steady_clock::now();
   std::this_thread::sleep_for(std::chrono::seconds(options.duration_sec));
   const auto end = std::chrono::steady_clock::now();
   collecting.store(false);
+  const auto end_ns = mdd::common::NowNs();
+  const auto final_seq = source_seq();
 
   std::optional<mdd::common::MetricsSnapshot> final_metrics;
   if (!options.inprocess_config.empty()) {
@@ -651,22 +725,29 @@ int main(int argc, char** argv) {
     snapshot_latencies.insert(snapshot_latencies.end(), stats.snapshot_latencies_ns.begin(),
                               stats.snapshot_latencies_ns.end());
   }
-  const LatencySummary inc = Summarize(&incremental_latencies);
-  const LatencySummary snap = Summarize(&snapshot_latencies);
-
   std::cout << "=== mdd_loadtest summary ===\n";
   std::cout << "mode=" << (options.inprocess_config.empty() ? "remote" : "inprocess")
             << " host=" << options.host << " clients=" << options.clients
             << " instruments=" << options.instruments.size() << " depth=" << options.depth
             << " warmup_sec=" << options.warmup_sec << " duration_sec=" << options.duration_sec
+            << " slow_clients="
+            << (options.incremental_processing_delay_ms
+                    ? options.slow_clients.value_or(options.clients)
+                    : 0)
             << " incremental_processing_delay_ms=" << options.incremental_processing_delay_ms
             << "\n";
   std::cout << "delivered_incrementals_per_sec=" << throughput
             << "  (sum across all clients; per-client rate = this / clients)\n";
-  std::cout << "incremental_latency_ns p50=" << inc.p50 << " p99=" << inc.p99
-            << " p999=" << inc.p999 << " samples=" << inc.samples << "\n";
-  std::cout << "snapshot_latency_ns p50=" << snap.p50 << " p99=" << snap.p99
-            << " p999=" << snap.p999 << " samples=" << snap.samples << "\n";
+  PrintLatency("incremental_latency_ns", &incremental_latencies);
+  PrintLatency("snapshot_latency_ns", &snapshot_latencies);
+  if (options.measure_fanout) {
+    try {
+      PrintFanout(session_stats, begin_ns, end_ns, initial_seq, final_seq);
+    } catch (const std::invalid_argument& ex) {
+      std::cerr << "invalid measurement: " << ex.what() << "\n";
+      return 2;
+    }
+  }
   std::cout << "client_counters delivered=" << total_incrementals << " resyncs=" << resyncs.load()
             << " errors=" << errors.load() << " peak_connected=" << peak_connected.load() << "\n";
 
@@ -678,6 +759,7 @@ int main(int argc, char** argv) {
       const mdd::common::MetricsSnapshot base = baseline.value();
       std::cout << "server_counters_delta backpressure_drops="
                 << current.total_backpressure_drops - base.total_backpressure_drops
+                << " superseded=" << current.total_superseded - base.total_superseded
                 << " loss_simulated_drops="
                 << current.total_loss_simulated_drops - base.total_loss_simulated_drops
                 << " resyncs_served=" << current.total_resyncs - base.total_resyncs

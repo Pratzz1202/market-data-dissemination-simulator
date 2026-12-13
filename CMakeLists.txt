@@ -106,6 +106,10 @@ target_link_libraries(mdd_replay PRIVATE mdd_server_lib)
 
 include(CTest)
 if(BUILD_TESTING)
+  add_executable(test_fanout tests/test_fanout.cpp)
+  target_include_directories(test_fanout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME test_fanout COMMAND test_fanout)
+
   add_executable(test_order_book tests/test_order_book.cpp)
   target_link_libraries(test_order_book PRIVATE mdd_server_lib)
   add_test(NAME test_order_book COMMAND test_order_book)
