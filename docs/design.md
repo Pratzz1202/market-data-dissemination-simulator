@@ -42,8 +42,10 @@ repairs are immediate and evenly spaced.
 
 A watermark waits for an empty instrument queue, skipping a check if
 data is pending. A later incremental can replace a pending watermark
-because its predecessor also signals a gap. The timer cannot detect a
-stalled simulator or a blocked transport. There is no recovery deadline.
+because its predecessor also signals a gap. Sequence checks require a
+working stream. The separate
+[read timeout](protocol.md#when-a-stream-goes-silent) covers silence
+across the entire stream. Neither provides a per-instrument deadline.
 
 ## What to discard
 
@@ -60,6 +62,32 @@ be recalled.
 relates a recovery snapshot to the incremental sequence it covers.
 Here the server serializes the handoff on one stream. Real multicast
 recovery can require caching updates from a separate channel.
+
+## Where the queue ends
+
+A [TCP comparison](resources.md) showed a slow reader falling behind
+even though the publisher never filled its queue. Once data enters
+gRPC, replacing the publisher queue cannot remove those earlier writes.
+
+The optional [delivery window](protocol.md#limiting-outstanding-deliveries)
+borrows the idea of limiting unacknowledged deliveries from
+[RabbitMQ consumer prefetch](https://www.rabbitmq.com/docs/confirms).
+When the window fills, the writer stops taking data from the queue.
+Unsent messages remain eligible for replacement by a snapshot.
+
+Three numbers answer different questions.
+
+| Number | Scope | Question |
+| --- | --- | --- |
+| Book sequence | Instrument | Can the next delta apply? |
+| Generation | Subscription activation | Is this message still for my subscription? |
+| Delivery ID | RPC | How many messages has the reader finished handling? |
+
+The [integration test](../tests/test_integration.cpp) skips every fifth
+incremental with one outstanding delivery allowed. It compares both sides
+of the client book against a second same-seed simulator without drops,
+at each repair and again on the first subsequent update. This checks the
+delivery and recovery path. Both instances share the same generator.
 
 ## What the counters mean
 

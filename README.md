@@ -9,20 +9,28 @@ publisher skips updates or one reader falls behind.
 
 ## How stale is a slow client's book?
 
-Four clients subscribed to one instrument at 1,000 updates per second.
-One took an extra 5 ms to process each incremental. The table shows
-medians from five runs per setting.
+One reader took an extra 5 ms per incremental on a 1,000-update/s feed.
+Three others read at full speed. In the [original in-process test](docs/benchmarks.md),
+shrinking the queue from 256 messages to four cut the delayed reader's
+mean book age from 139 ms to 8 ms. **Over TCP it stayed about two seconds
+behind with either queue.** Writes completed while data waited downstream.
 
-| Queue limit | Slow client's mean book age | Other clients' median age | Snapshots applied across all clients | Updates applied by all four |
+The publisher can now limit how many data messages it sends before the
+reader reports progress. These are medians from eight TCP loopback runs
+per setting, each with four queue slots and a three-second measurement window.
+
+| Max outstanding | Slow reader's mean book age | CPU (% of one core) | Loopback traffic | Updates applied by all four |
 | ---: | ---: | ---: | ---: | ---: |
-| 256 | 138.93 ms | 0.59 ms | 10 | 13.85% |
-| 4 | 8.29 ms | 0.60 ms | 436 | 14.66% |
+| Off | 2,004.70 ms | 21.51% | 551 kB/s | 0% |
+| 1 | 3.23 ms | 42.95% | 1,106 kB/s | 16.63% |
+| 4 | 12.90 ms | 42.33% | 1,085 kB/s | 19.45% |
+| 16 | 43.02 ms | 42.38% | 1,076 kB/s | 19.47% |
 
-Shortening the queue helped the slow reader see a fresher book. It still
-missed most individual updates. **A snapshot restores state, but it
-cannot tell you what happened between snapshots.**
+With the limit off, the delayed client was still reading warmup data.
+With it on, snapshots restored the latest book but skipped intervening
+changes. None of these settings delivered every event to the slow reader.
 
-[Experiment and raw results](docs/benchmarks.md) · [Recovery design](docs/design.md) ·
+[CPU and TCP measurements](docs/resources.md) · [Recovery design](docs/design.md) ·
 [Protocol and recording format](docs/protocol.md)
 
 ## Build and reproduce
@@ -37,11 +45,13 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ./build/mdd_loadtest --inprocess_config docs/bench_configs/fanout_1x100_1k.json \
   --clients 4 --duration_sec 3 --measure_fanout --slow_clients 1 \
-  --incremental_processing_delay_ms 5 --queue_limit_per_instrument 4
+  --incremental_processing_delay_ms 5 --queue_limit_per_instrument 4 \
+  --loopback --max_inflight 4
 ```
 
-Change the queue limit to 256 for the comparison. Run
-`python3 tools/recovery_study.py > build/trials.csv` for all 25 trials.
+Set `--max_inflight 0` for the control. Remove `--loopback` to use
+in-process gRPC. Run `python3 tools/recovery_study.py --transport
+loopback --windows > build/windows.csv` to repeat the full TCP sweep.
 
 ## What happens if the last update goes missing?
 
@@ -55,6 +65,15 @@ periodic sequence numbers and request snapshots when behind. Expect zero
 delivered incrementals, nonzero resyncs and no incremental latency samples.
 If a client queue fills, the publisher replaces pending data with a
 current snapshot during the same publish call.
+
+## Can old messages corrupt a new subscription?
+
+The client assigns a new generation on every rejoin. The
+[lifecycle test](tests/test_stream_lifecycle.cpp) sends a stale snapshot,
+watermark and delta after reusing a subscription ID. It also tests a
+silent server and a reconnect to a lower sequence number. The CLI uses
+a five-second read timeout. [Compatibility and limits](docs/protocol.md)
+explain when another instrument can mask a stall.
 
 ## Separate processes and replay
 
@@ -76,6 +95,7 @@ Strict replay requires a complete MDD2 file. It checks framing, checksum,
 sequence continuity, snapshot consistency and final levels.
 
 The source generates aggregate price levels. It does not match orders.
-The experiments use in-process gRPC and application-level loss injection.
+The experiments use in-process gRPC or TCP loopback with application-level
+loss injection.
 They establish no latency bound for a network or a live exchange.
 The example uses insecure local transport.

@@ -6,7 +6,10 @@ reader's mean book age in all five comparisons. It also increased the
 number of applied snapshots from a median of 10 to 436 in three seconds.
 A consumer that needs every event would still miss most transitions.
 
-## Results
+## Original results at [8bb1f1a](https://github.com/Pratzz1202/market-data-dissemination-simulator/tree/8bb1f1a)
+
+The [follow-up](resources.md) adds CPU and traffic measurements.
+The original run below used the in-process transport only.
 
 Each cell is the median of five runs. Ages and delivery windows are in
 milliseconds. [Raw rows](recovery.csv) include all 25 runs.
@@ -66,7 +69,7 @@ it can catch up in bursts. The study records actual generated counts.
 Instrumentation stores per-client traces until shutdown. Trace memory
 grows with run length and event rate.
 
-## Reproduce
+## Reproduce the workload
 
 Build as in the [README](../README.md), then run from the repository root.
 
@@ -74,8 +77,8 @@ Build as in the [README](../README.md), then run from the repository root.
 python3 tools/recovery_study.py > build/trials.csv
 ```
 
-The [script](../tools/recovery_study.py) rotates five conditions through
-five starting positions. Each trial starts a fresh server, uses seed 123,
+The [current script](../tools/recovery_study.py) includes resource counters
+and rotates five conditions through five starting positions. Each trial starts a fresh server, uses seed 123,
 warms up for one second and measures three seconds. The [source](bench_configs/fanout_1x100_1k.json)
 targets 1,000 updates per second for one symbol with 40 initial levels
 per side. The delay applies to incrementals only. All clients share an
