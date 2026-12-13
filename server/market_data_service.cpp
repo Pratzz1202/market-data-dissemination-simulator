@@ -78,7 +78,9 @@ grpc::Status MarketDataServiceImpl::Stream(
 
   common::Logger::Instance().Log("client_connected", {{"client_id", client_id}});
 
-  std::thread writer_thread([connection] { connection->WriteLoop(); });
+  std::thread writer_thread([this, connection] {
+    connection->WriteLoop(options_.measure_payload ? &payload_ : nullptr);
+  });
 
   mdd::ServerMsg hello;
   auto* server_hello = hello.mutable_server_hello();
@@ -88,6 +90,7 @@ grpc::Status MarketDataServiceImpl::Stream(
   server_hello->add_capabilities("resync");
   server_hello->add_capabilities("reset");
   server_hello->add_capabilities("watermark");
+  server_hello->add_capabilities("generation");
   publisher_.SendControl(client_id, hello);
 
   mdd::ClientMsg incoming;
@@ -162,7 +165,7 @@ void MarketDataServiceImpl::HandleSubscribe(const std::string& client_id,
   // Full-depth snapshot; requested_depth is a client display preference and
   // must not truncate protocol state (see Simulator::BuildSnapshot).
   const auto snapshot = simulator_.BuildSnapshot(instrument_id, 0, false, "SUBSCRIBE");
-  publisher_.SendSnapshotToClient(client_id, snapshot);
+  publisher_.SendSnapshotToClient(client_id, snapshot, subscribe.generation());
   common::Logger::Instance().Log("snapshot_sent",
                                  {{"client_id", client_id},
                                   {"instrument_id", instrument_id},

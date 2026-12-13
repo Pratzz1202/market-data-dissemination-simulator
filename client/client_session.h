@@ -22,6 +22,7 @@ struct ClientSessionOptions {
   std::string target = "localhost:50051";
   bool auto_reconnect = true;
   uint32_t reconnect_delay_ms = 1000;
+  uint32_t read_timeout_ms = 0;  // opt in to stream-wide idle detection
   uint32_t schema_version = 1;
   std::string client_build_id = "mdd_client_1.0";
   std::shared_ptr<grpc::Channel> channel_override;
@@ -64,6 +65,7 @@ class ClientSession {
   struct DesiredSubscription {
     uint32_t depth = 0;
     uint64_t subscription_id = 0;
+    uint64_t generation = 0;
   };
 
   void Run();
@@ -76,7 +78,7 @@ class ClientSession {
   void HandleServerMessage(const mdd::ServerMsg& msg);
 
   void RequestResync(const std::string& instrument_id, const std::string& reason,
-                     uint64_t last_seq_seen);
+                     uint64_t last_seq_seen, uint64_t generation, bool retry = false);
 
   ClientSessionOptions options_;
   std::shared_ptr<grpc::Channel> channel_;

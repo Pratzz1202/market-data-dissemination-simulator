@@ -38,6 +38,7 @@ struct CliOptions {
   bool auto_reconnect = true;
   uint32_t reconnect_delay_ms = 1000;
   uint32_t ping_interval_ms = 0;
+  uint32_t read_timeout_ms = 5000;
   uint32_t duration_sec = 0;
   bool interactive = false;
   bool quiet = false;
@@ -84,6 +85,8 @@ bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
       options->auto_reconnect = false;
     } else if (arg == "--reconnect_delay_ms") {
       if (!next_number(&options->reconnect_delay_ms)) return false;
+    } else if (arg == "--read_timeout_ms") {
+      if (!next_number(&options->read_timeout_ms)) return false;
     } else if (arg == "--ping_interval_ms") {
       if (!next_number(&options->ping_interval_ms)) return false;
     } else if (arg == "--duration_sec") {
@@ -124,6 +127,7 @@ void PrintUsage() {
             << "  --subscribe <instrument>   (repeatable)\n"
             << "  --depth <n>\n"
             << "  --duration_sec <n>\n"
+            << "  --read_timeout_ms <n>     idle stream timeout (default 5000, 0 disables)\n"
             << "  --ping_interval_ms <n>\n"
             << "  --interactive\n"
             << "  --no_reconnect\n"
@@ -171,6 +175,7 @@ int main(int argc, char** argv) {
   session_options.target = options.host;
   session_options.auto_reconnect = options.auto_reconnect;
   session_options.reconnect_delay_ms = options.reconnect_delay_ms;
+  session_options.read_timeout_ms = options.read_timeout_ms;
   session_options.verbose = !options.quiet;
 
   mdd::client::ClientSession session(session_options);

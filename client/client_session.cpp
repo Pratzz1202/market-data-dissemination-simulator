@@ -8,6 +8,61 @@
 
 namespace mdd::client {
 
+namespace {
+// Separate from the gRPC writer so a blocked Write cannot prevent cancellation.
+// The monitor borrows the RPC context only until its thread has joined.
+class StreamWatch {
+ public:
+  StreamWatch(grpc::ClientContext& context, ClientSession& session, uint32_t timeout_ms)
+      : timeout_(std::chrono::milliseconds(timeout_ms)) {
+    if (timeout_ms == 0) return;
+    thread_ = std::thread([this, &context, &session] {
+      std::unique_lock<std::mutex> lock(mu_);
+      while (!done_) {
+        const auto last = last_read_;
+        if (cv_.wait_until(lock, last + timeout_ / 2, [&] { return done_; })) break;
+        if (last_read_ != last) continue;
+        session.Ping();
+        if (cv_.wait_until(lock, last + timeout_, [&] { return done_; })) break;
+        if (last_read_ != last) continue;
+        expired_ = true;
+        context.TryCancel();
+        break;
+      }
+    });
+  }
+
+  void Received() {
+    if (timeout_.count() == 0) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    last_read_ = Clock::now();
+  }
+
+  bool Finish() {
+    if (thread_.joinable()) {
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        done_ = true;
+      }
+      cv_.notify_one();
+      thread_.join();
+    }
+    return expired_;
+  }
+  ~StreamWatch() { Finish(); }
+
+ private:
+  using Clock = std::chrono::steady_clock;
+  Clock::duration timeout_;
+  Clock::time_point last_read_ = Clock::now();
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::thread thread_;
+  bool done_ = false;
+  bool expired_ = false;
+};
+}  // namespace
+
 ClientSession::ClientSession(ClientSessionOptions options) : options_(std::move(options)) {
   if (options_.channel_override != nullptr) {
     channel_ = options_.channel_override;
@@ -56,17 +111,18 @@ void ClientSession::Subscribe(const std::string& instrument_id, uint32_t depth,
                               uint64_t subscription_id) {
   {
     std::lock_guard<std::mutex> lock(desired_mu_);
-    if (subscription_id == 0) {
-      subscription_id = subscription_counter_++;
-    }
+    if (desired_subscriptions_.contains(instrument_id)) return;
+    const uint64_t generation = subscription_counter_++;
+    if (subscription_id == 0) subscription_id = generation;
     apply_engine_.SetSubscribed(instrument_id, depth);
-    desired_subscriptions_[instrument_id] = DesiredSubscription{depth, subscription_id};
+    desired_subscriptions_[instrument_id] = DesiredSubscription{depth, subscription_id, generation};
 
     mdd::ClientMsg msg;
     auto* subscribe = msg.mutable_subscribe();
     subscribe->set_instrument_id(instrument_id);
     subscribe->set_requested_depth(depth);
     subscribe->set_subscription_id(subscription_id);
+    subscribe->set_generation(generation);
     // Checked under desired_mu_: Run() flips stream_connected_ under the same
     // lock after snapshotting the desired set, so a concurrent Subscribe
     // either lands in that snapshot or observes connected and enqueues here —
@@ -127,6 +183,7 @@ bool ClientSession::WriteInitialHandshake(
   payload->add_capabilities("reset");
   payload->add_capabilities("auto_reconnect");
   payload->add_capabilities("watermark");
+  payload->add_capabilities("generation");
   return stream->Write(hello);
 }
 
@@ -152,6 +209,7 @@ bool ClientSession::WriteCurrentSubscriptions(
     subscribe->set_instrument_id(instrument_id);
     subscribe->set_requested_depth(sub.depth);
     subscribe->set_subscription_id(sub.subscription_id);
+    subscribe->set_generation(sub.generation);
     if (!stream->Write(msg)) {
       stream_connected_.store(false);
       return false;
@@ -168,8 +226,10 @@ void ClientSession::Run() {
       if (stop_.load()) break;
       active_context_ = &context;
     }
+    StreamWatch watch(context, *this, options_.read_timeout_ms);
     auto stream = stub_->Stream(&context);
     if (!stream) {
+      watch.Finish();
       {
         std::lock_guard<std::mutex> lock(stream_ctx_mu_);
         active_context_ = nullptr;
@@ -181,6 +241,7 @@ void ClientSession::Run() {
     if (!WriteInitialHandshake(stream.get()) || !WriteCurrentSubscriptions(stream.get())) {
       stream->WritesDone();
       auto status = stream->Finish();
+      if (watch.Finish() && callbacks_.on_error) callbacks_.on_error("STREAM_TIMEOUT");
       {
         std::lock_guard<std::mutex> lock(stream_ctx_mu_);
         active_context_ = nullptr;
@@ -212,6 +273,13 @@ void ClientSession::Run() {
 
     mdd::ServerMsg incoming;
     while (!stop_.load() && stream_active.load() && stream->Read(&incoming)) {
+      watch.Received();
+      if ((incoming.has_snapshot() || incoming.has_incremental() || incoming.has_watermark()) &&
+          incoming.generation() == 0) {
+        if (callbacks_.on_error) callbacks_.on_error("MISSING_GENERATION");
+        context.TryCancel();
+        break;
+      }
       HandleServerMessage(incoming);
     }
 
@@ -233,6 +301,10 @@ void ClientSession::Run() {
 
     stream->WritesDone();
     auto status = stream->Finish();
+    if (watch.Finish() && !stop_.load()) {
+      if (options_.verbose) common::Logger::Instance().Log("stream_timeout", {});
+      if (callbacks_.on_error) callbacks_.on_error("STREAM_TIMEOUT");
+    }
     {
       std::lock_guard<std::mutex> lock(stream_ctx_mu_);
       active_context_ = nullptr;
@@ -282,21 +354,22 @@ void ClientSession::WriterLoop(grpc::ClientReaderWriter<mdd::ClientMsg, mdd::Ser
 }
 
 void ClientSession::RequestResync(const std::string& instrument_id, const std::string& reason,
-                                  uint64_t last_seq_seen) {
-  if (!apply_engine_.BeginResync(instrument_id)) {
-    return;
+                                  uint64_t last_seq_seen, uint64_t generation, bool retry) {
+  {
+    std::lock_guard<std::mutex> lock(desired_mu_);
+    const auto sub = desired_subscriptions_.find(instrument_id);
+    if (!stream_connected_.load() || sub == desired_subscriptions_.end() ||
+        sub->second.generation != generation)
+      return;
+    if (retry) apply_engine_.EndResync(instrument_id);
+    if (!apply_engine_.BeginResync(instrument_id)) return;
+    mdd::ClientMsg msg;
+    auto* resync = msg.mutable_resync_request();
+    resync->set_instrument_id(instrument_id);
+    resync->set_reason(reason);
+    resync->set_last_seq_seen(last_seq_seen);
+    Enqueue(msg);
   }
-  if (!stream_connected_.load()) {
-    apply_engine_.EndResync(instrument_id);
-    return;
-  }
-
-  mdd::ClientMsg msg;
-  auto* resync = msg.mutable_resync_request();
-  resync->set_instrument_id(instrument_id);
-  resync->set_reason(reason);
-  resync->set_last_seq_seen(last_seq_seen);
-  Enqueue(msg);
 
   if (options_.verbose) {
     common::Logger::Instance().Log("resync_requested",
@@ -311,6 +384,14 @@ void ClientSession::RequestResync(const std::string& instrument_id, const std::s
 }
 
 void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
+  // Check after any artificial delay, under the same lock as subscribe and
+  // unsubscribe. Never hold this lock while calling user code.
+  std::unique_lock<std::mutex> lock(desired_mu_, std::defer_lock);
+  auto current = [&](const std::string& id) {
+    lock.lock();
+    const auto it = desired_subscriptions_.find(id);
+    return it != desired_subscriptions_.end() && it->second.generation == msg.generation();
+  };
   switch (msg.payload_case()) {
     case mdd::ServerMsg::kServerHello: {
       if (options_.verbose) {
@@ -322,17 +403,22 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
       break;
     }
     case mdd::ServerMsg::kWatermark: {
+      if (!current(msg.watermark().instrument_id())) return;
       const auto result = apply_engine_.OnWatermark(msg.watermark());
+      lock.unlock();
       if (result.decision == ApplyDecision::kNeedResync) {
-        RequestResync(msg.watermark().instrument_id(), result.reason, result.expected_prev);
+        RequestResync(msg.watermark().instrument_id(), result.reason, result.expected_prev,
+                      msg.generation());
       }
       break;
     }
     case mdd::ServerMsg::kSnapshot: {
-      if (!apply_engine_.OnSnapshot(msg.snapshot())) {
-        const auto& id = msg.snapshot().instrument_id();
-        apply_engine_.EndResync(id);
-        RequestResync(id, "INVALID_SNAPSHOT", 0);
+      const auto& id = msg.snapshot().instrument_id();
+      if (!current(id)) return;
+      const bool applied = apply_engine_.OnSnapshot(msg.snapshot());
+      lock.unlock();
+      if (!applied) {
+        RequestResync(id, "INVALID_SNAPSHOT", 0, msg.generation(), true);
         break;
       }
       if (msg.snapshot().server_timestamp_ns() > 0 && callbacks_.on_snapshot_latency_ns) {
@@ -356,7 +442,9 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
         std::this_thread::sleep_for(
             std::chrono::milliseconds(options_.incremental_processing_delay_ms));
       }
+      if (!current(msg.incremental().instrument_id())) return;
       const auto result = apply_engine_.OnIncremental(msg.incremental());
+      lock.unlock();
       if (result.decision == ApplyDecision::kApplied) {
         if (msg.incremental().server_timestamp_ns() > 0 && callbacks_.on_incremental_latency_ns) {
           const auto now = common::NowNs();
@@ -383,7 +471,8 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
                                           {"got_prev", common::ToString(result.got_prev)},
                                           {"reason", result.reason}});
         }
-        RequestResync(msg.incremental().instrument_id(), result.reason, result.expected_prev);
+        RequestResync(msg.incremental().instrument_id(), result.reason, result.expected_prev,
+                      msg.generation());
       }
       break;
     }

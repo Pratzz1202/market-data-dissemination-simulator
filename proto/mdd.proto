@@ -41,6 +41,8 @@ message Subscribe {
   string instrument_id = 1;
   uint32 requested_depth = 2;
   uint64 subscription_id = 3;
+  // Unique per activation on this stream, even when the user reuses an ID.
+  uint64 generation = 4;
 }
 
 message Unsubscribe {
@@ -114,6 +116,8 @@ message Watermark {
 }
 
 message ServerMsg {
+  // Per-client envelope metadata, never part of source recordings.
+  uint64 generation = 8;
   oneof payload {
     ServerHello server_hello = 1;
     Snapshot snapshot = 2;

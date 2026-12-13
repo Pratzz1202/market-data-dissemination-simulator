@@ -27,7 +27,7 @@ bool ClientConnection::Enqueue(const std::string& instrument_id, const mdd::Serv
   std::lock_guard<std::mutex> lock(mu_);
   if (closed_) return false;
 
-  auto& queue = queues_[instrument_id];
+  auto& queue = queues_[instrument_id].messages;
   if (msg.has_watermark() && !queue.empty()) return true;
   if (msg.has_incremental()) {
     if (!queue.empty() && queue.back().has_watermark()) {
@@ -59,7 +59,9 @@ bool ClientConnection::Enqueue(const std::string& instrument_id, const mdd::Serv
 bool ClientConnection::EnqueueReset(const std::string& instrument_id, const mdd::ServerMsg& msg) {
   std::lock_guard<std::mutex> lock(mu_);
   if (closed_) return false;
-  auto& queue = queues_[instrument_id];
+  auto& pending = queues_[instrument_id];
+  if (msg.generation() != 0) pending.generation = msg.generation();
+  auto& queue = pending.messages;
   if (queue.empty()) ready_.push_back(instrument_id);
   const auto replaced = std::count_if(queue.begin(), queue.end(),
                                       [](const auto& item) { return item.has_incremental(); });
@@ -88,8 +90,10 @@ bool ClientConnection::PopNext(mdd::ServerMsg* msg) {
 
   std::string id = std::move(ready_.front());
   ready_.pop_front();
-  auto& queue = queues_.at(id);
+  auto& pending = queues_.at(id);
+  auto& queue = pending.messages;
   *msg = std::move(queue.front());
+  msg->set_generation(pending.generation);
   queue.pop_front();
   if (!queue.empty()) ready_.push_back(std::move(id));
   return true;
@@ -100,12 +104,16 @@ uint64_t ClientConnection::TotalPending() const {
   return TotalPendingLocked();
 }
 
-void ClientConnection::WriteLoop() {
+void ClientConnection::WriteLoop(PayloadCounters* counters) {
   mdd::ServerMsg msg;
   while (PopNext(&msg)) {
     if (!stream_->Write(msg)) {
       Close();
       return;
+    }
+    if (counters) {
+      auto& bytes = msg.has_snapshot() ? counters->snapshots : counters->other;
+      bytes.fetch_add(msg.ByteSizeLong(), std::memory_order_relaxed);
     }
   }
 }
@@ -113,7 +121,7 @@ void ClientConnection::WriteLoop() {
 uint64_t ClientConnection::TotalPendingLocked() const {
   uint64_t total = 0;
   for (const auto& [_, queue] : queues_) {
-    total += static_cast<uint64_t>(queue.size());
+    total += static_cast<uint64_t>(queue.messages.size());
   }
   return total;
 }
@@ -171,13 +179,15 @@ bool Publisher::SendControl(const std::string& client_id, const mdd::ServerMsg& 
   return client->Enqueue(kControlChannel, msg);
 }
 
-bool Publisher::SendSnapshotToClient(const std::string& client_id, const mdd::Snapshot& snapshot) {
+bool Publisher::SendSnapshotToClient(const std::string& client_id, const mdd::Snapshot& snapshot,
+                                     uint64_t generation) {
   const auto client = GetClient(client_id);
   if (client == nullptr) {
     return false;
   }
 
   mdd::ServerMsg msg;
+  msg.set_generation(generation);
   *msg.mutable_snapshot() = snapshot;
   const bool enqueued = client->EnqueueReset(snapshot.instrument_id(), msg);
   if (enqueued) {

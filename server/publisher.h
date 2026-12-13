@@ -2,6 +2,7 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,12 @@
 #include "server/subscription_manager.h"
 
 namespace mdd::server {
+
+// Optional benchmark counters. Count only successful server stream writes.
+struct PayloadCounters {
+  std::atomic<uint64_t> snapshots{0};
+  std::atomic<uint64_t> other{0};
+};
 
 class ClientConnection {
  public:
@@ -42,7 +49,7 @@ class ClientConnection {
   bool PopNext(mdd::ServerMsg* msg);
   uint64_t TotalPending() const;
 
-  void WriteLoop();
+  void WriteLoop(PayloadCounters* counters = nullptr);
 
  private:
   uint64_t TotalPendingLocked() const;
@@ -55,7 +62,11 @@ class ClientConnection {
   std::condition_variable cv_;
   bool closed_ = false;
 
-  std::unordered_map<std::string, std::deque<mdd::ServerMsg>> queues_;
+  struct Pending {
+    uint64_t generation = 0;
+    std::deque<mdd::ServerMsg> messages;
+  };
+  std::unordered_map<std::string, Pending> queues_;
   std::deque<std::string> ready_;
 };
 
@@ -77,7 +88,8 @@ class Publisher {
   void SetSnapshotProvider(SnapshotProvider provider);
 
   bool SendControl(const std::string& client_id, const mdd::ServerMsg& msg);
-  bool SendSnapshotToClient(const std::string& client_id, const mdd::Snapshot& snapshot);
+  bool SendSnapshotToClient(const std::string& client_id, const mdd::Snapshot& snapshot,
+                            uint64_t generation = 0);
   bool SendErrorToClient(const std::string& client_id, const std::string& instrument_id,
                          const std::string& code, const std::string& message);
 

@@ -106,6 +106,11 @@ target_link_libraries(mdd_replay PRIVATE mdd_server_lib)
 
 include(CTest)
 if(BUILD_TESTING)
+  add_executable(test_stream_lifecycle tests/test_stream_lifecycle.cpp)
+  target_link_libraries(test_stream_lifecycle PRIVATE mdd_client_lib)
+  add_test(NAME test_stream_lifecycle COMMAND test_stream_lifecycle)
+  set_tests_properties(test_stream_lifecycle PROPERTIES TIMEOUT 20)
+
   add_executable(test_fanout tests/test_fanout.cpp)
   target_include_directories(test_fanout PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_fanout COMMAND test_fanout)

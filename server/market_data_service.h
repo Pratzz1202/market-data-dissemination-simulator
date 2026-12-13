@@ -26,6 +26,7 @@ struct ServiceOptions {
   size_t queue_limit_per_instrument = 256;
   uint32_t drop_every_n = 0;
   std::string record_path;
+  bool measure_payload = false;
 };
 
 class MarketDataServiceImpl final : public mdd::MarketDataService::Service {
@@ -35,6 +36,7 @@ class MarketDataServiceImpl final : public mdd::MarketDataService::Service {
 
   void StartSimulation();
   bool StopSimulation();
+  const PayloadCounters& Payload() const { return payload_; }
   uint64_t CurrentSeq(const std::string& id) const { return simulator_.CurrentSeq(id); }
 
   grpc::Status Stream(grpc::ServerContext* context,
@@ -49,6 +51,7 @@ class MarketDataServiceImpl final : public mdd::MarketDataService::Service {
 
   RuntimeConfig runtime_config_;
   ServiceOptions options_;
+  PayloadCounters payload_;
 
   Simulator simulator_;
   SubscriptionManager subscriptions_;
