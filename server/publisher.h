@@ -41,11 +41,13 @@ class ClientConnection {
   // snapshot supersedes them).
   bool EnqueueReset(const std::string& instrument_id, const mdd::ServerMsg& msg);
 
+  void SetWindow(uint32_t limit);
+  bool Acknowledge(uint64_t through);
   void Close();
   bool IsClosed() const;
 
   // Blocks until a message is available; returns false once closed and
-  // drained. Never yields an empty message.
+  // drained, or when closed with no remaining delivery credit.
   bool PopNext(mdd::ServerMsg* msg);
   uint64_t TotalPending() const;
 
@@ -61,6 +63,9 @@ class ClientConnection {
   mutable std::mutex mu_;
   std::condition_variable cv_;
   bool closed_ = false;
+  uint32_t window_ = 0;
+  uint64_t sent_ = 0;
+  uint64_t consumed_ = 0;
 
   struct Pending {
     uint64_t generation = 0;

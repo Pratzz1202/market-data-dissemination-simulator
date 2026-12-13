@@ -22,6 +22,7 @@ struct ClientSessionOptions {
   std::string target = "localhost:50051";
   bool auto_reconnect = true;
   uint32_t reconnect_delay_ms = 1000;
+  uint32_t max_inflight = 0;
   uint32_t read_timeout_ms = 0;  // opt in to stream-wide idle detection
   uint32_t schema_version = 1;
   std::string client_build_id = "mdd_client_1.0";

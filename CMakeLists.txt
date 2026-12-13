@@ -134,6 +134,7 @@ if(BUILD_TESTING)
   add_executable(test_publisher tests/test_publisher.cpp)
   target_link_libraries(test_publisher PRIVATE mdd_server_lib)
   add_test(NAME test_publisher COMMAND test_publisher)
+  set_tests_properties(test_publisher PROPERTIES TIMEOUT 15)
 
   add_executable(test_subscription_manager tests/test_subscription_manager.cpp)
   target_link_libraries(test_subscription_manager PRIVATE mdd_server_lib)

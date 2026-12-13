@@ -1,5 +1,11 @@
 name: Recovery study
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      windows:
+        type: boolean
+        description: Compare delivery windows over TCP
+        default: false
 permissions:
   contents: read
 jobs:
@@ -20,8 +26,13 @@ jobs:
           uname -srmo
           c++ --version
           pkg-config --modversion grpc++ protobuf
-          python3 tools/recovery_study.py --transport both | tee trials.csv
-          test "$(wc -l < trials.csv)" -eq 51
+          if [ "${{ inputs.windows }}" = true ]; then
+            python3 tools/recovery_study.py --transport loopback --windows | tee trials.csv
+            test "$(wc -l < trials.csv)" -eq 65
+          else
+            python3 tools/recovery_study.py --transport both | tee trials.csv
+            test "$(wc -l < trials.csv)" -eq 51
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: recovery-study

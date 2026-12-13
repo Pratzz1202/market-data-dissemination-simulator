@@ -141,7 +141,12 @@ int TestGapInjectionAndResyncOverGrpc() {
   service_options.drop_every_n = 5;
   InProcessServerHarness harness(BuildConfig(1200), 99, service_options);
 
-  auto client = MakeClient(harness.Channel(), false);
+  mdd::client::ClientSessionOptions options;
+  options.channel_override = harness.Channel();
+  options.max_inflight = 1;
+  options.auto_reconnect = false;
+  options.verbose = false;
+  auto client = std::make_unique<mdd::client::ClientSession>(options);
 
   std::atomic<uint64_t> resyncs{0};
   mdd::client::ClientSessionCallbacks callbacks;

@@ -60,6 +60,31 @@ int TestControlBypassesBound() {
   return 0;
 }
 
+int TestDeliveryWindow() {
+  mdd::server::ClientConnection connection("c", nullptr, 2);
+  connection.SetWindow(1);
+  CHECK(connection.Enqueue("X", MakeIncrementalMsg("X", 1)));
+  CHECK(connection.Enqueue("X", MakeIncrementalMsg("X", 2)));
+  mdd::ServerMsg out;
+  CHECK(connection.PopNext(&out) && out.delivery_id() == 1);
+  CHECK(!connection.Acknowledge(2));  // queued but not sent
+  mdd::ServerMsg pong;
+  pong.mutable_pong();
+  CHECK(connection.Enqueue("__control__", pong));
+  CHECK(connection.PopNext(&out) && out.has_pong() && !out.delivery_id());
+  mdd::ServerMsg replacement;
+  replacement.mutable_snapshot()->set_instrument_id("X");
+  replacement.mutable_snapshot()->set_snapshot_seq(3);
+  CHECK(connection.EnqueueReset("X", replacement));
+  CHECK(connection.Acknowledge(1));
+  CHECK(!connection.Acknowledge(1));
+  CHECK(connection.PopNext(&out) && out.has_snapshot() && out.delivery_id() == 2);
+  CHECK(connection.Enqueue("X", MakeIncrementalMsg("X", 4)));
+  connection.Close();
+  CHECK(!connection.PopNext(&out));
+  return 0;
+}
+
 int TestControlLimit() {
   mdd::server::ClientConnection connection("c1", nullptr, 1);
   mdd::ServerMsg pong;
@@ -180,6 +205,7 @@ int TestPublisherBackpressureDropAndReset() {
 }  // namespace
 
 int main() {
+  if (TestDeliveryWindow() != 0) return 1;
   if (TestIncrementalQueueBound() != 0) return 1;
   if (TestControlLimit() != 0) return 1;
   if (TestControlBypassesBound() != 0) return 1;

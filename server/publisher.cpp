@@ -72,6 +72,19 @@ bool ClientConnection::EnqueueReset(const std::string& instrument_id, const mdd:
   return true;
 }
 
+void ClientConnection::SetWindow(uint32_t limit) {
+  std::lock_guard<std::mutex> lock(mu_);
+  window_ = limit;
+}
+
+bool ClientConnection::Acknowledge(uint64_t through) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!window_ || through <= consumed_ || through > sent_) return false;
+  consumed_ = through;
+  cv_.notify_one();
+  return true;
+}
+
 void ClientConnection::Close() {
   std::lock_guard<std::mutex> lock(mu_);
   closed_ = true;
@@ -85,15 +98,22 @@ bool ClientConnection::IsClosed() const {
 
 bool ClientConnection::PopNext(mdd::ServerMsg* msg) {
   std::unique_lock<std::mutex> lock(mu_);
-  cv_.wait(lock, [&] { return closed_ || !ready_.empty(); });
-  if (ready_.empty()) return false;
-
-  std::string id = std::move(ready_.front());
-  ready_.pop_front();
+  // Keep unsent data replaceable until the reader reports progress. A
+  // control reply (including a pong) must not require data credit.
+  auto full = [&] { return window_ != 0 && sent_ - consumed_ >= window_; };
+  auto next = [&] {
+    return full() ? std::find(ready_.begin(), ready_.end(), kControlChannel) : ready_.begin();
+  };
+  cv_.wait(lock, [&] { return closed_ || next() != ready_.end(); });
+  const auto it = next();
+  if (it == ready_.end()) return false;
+  std::string id = std::move(*it);
+  ready_.erase(it);
   auto& pending = queues_.at(id);
   auto& queue = pending.messages;
   *msg = std::move(queue.front());
   msg->set_generation(pending.generation);
+  if (window_ && id != kControlChannel) msg->set_delivery_id(++sent_);
   queue.pop_front();
   if (!queue.empty()) ready_.push_back(std::move(id));
   return true;

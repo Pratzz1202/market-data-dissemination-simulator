@@ -41,6 +41,7 @@ struct CliOptions {
   std::optional<uint32_t> slow_clients;
   bool measure_fanout = false;
   bool loopback = false;
+  uint32_t max_inflight = 0;
   uint32_t depth = 10;
   uint32_t incremental_processing_delay_ms = 0;
   std::vector<std::string> instruments;
@@ -203,6 +204,8 @@ bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
       uint32_t n = 0;
       if (!next_number(&n)) return false;
       options->slow_clients = n;
+    } else if (arg == "--max_inflight") {
+      if (!next_number(&options->max_inflight)) return false;
     } else if (arg == "--loopback") {
       options->loopback = true;
     } else if (arg == "--measure_fanout") {
@@ -282,6 +285,7 @@ void PrintUsage() {
             << "  --depth <n>\n"
             << "  --incremental_processing_delay_ms <ms>\n"
             << "  --slow_clients <n>  delay only the first n clients (default all)\n"
+            << "  --max_inflight <n>  unacknowledged data messages per stream (0 disables)\n"
             << "  --loopback   use localhost TCP for the embedded server\n"
             << "  --measure_fanout    measure book age and delivery windows for one local symbol\n"
             << "  --seed <n>\n"
@@ -619,6 +623,7 @@ int main(int argc, char** argv) {
   for (uint32_t i = 0; i < options.clients; ++i) {
     mdd::client::ClientSessionOptions client_options;
     client_options.target = options.host;
+    client_options.max_inflight = options.max_inflight;
     client_options.auto_reconnect = true;
     client_options.reconnect_delay_ms = 500;
     client_options.verbose = options.verbose_logs;
@@ -763,7 +768,8 @@ int main(int argc, char** argv) {
   }
   std::cout << "=== mdd_loadtest summary ===\n";
   const char* mode = options.loopback ? "loopback" : (inprocess.service ? "inprocess" : "remote");
-  std::cout << "mode=" << mode << " host=" << (inprocess.service ? "local" : options.host)
+  std::cout << "mode=" << mode << " max_inflight=" << options.max_inflight
+            << " host=" << (inprocess.service ? "local" : options.host)
             << " clients=" << options.clients << " instruments=" << options.instruments.size()
             << " depth=" << options.depth << " warmup_sec=" << options.warmup_sec
             << " duration_sec=" << options.duration_sec << " slow_clients="

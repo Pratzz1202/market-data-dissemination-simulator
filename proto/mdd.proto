@@ -34,6 +34,7 @@ message LevelDelta {
 message ClientHello {
   uint32 schema_version = 1;
   string client_build_id = 2;
+  uint32 max_inflight = 4;  // zero disables application acknowledgements
   repeated string capabilities = 3;
 }
 
@@ -66,6 +67,7 @@ message ClientMsg {
     Unsubscribe unsubscribe = 3;
     ResyncRequest resync_request = 4;
     Ping ping = 5;
+    uint64 consumed_through = 6;
   }
 }
 
@@ -118,6 +120,7 @@ message Watermark {
 message ServerMsg {
   // Per-client envelope metadata, never part of source recordings.
   uint64 generation = 8;
+  uint64 delivery_id = 9;  // stream-local, independent of the book sequence
   oneof payload {
     ServerHello server_hello = 1;
     Snapshot snapshot = 2;

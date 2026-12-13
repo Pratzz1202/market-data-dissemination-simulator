@@ -53,7 +53,7 @@ jobs:
       - name: TCP loopback smoke
         run: |
           ./build/mdd_loadtest --inprocess_config docs/bench_configs/fanout_1x100_1k.json \
-            --loopback --clients 2 --duration_sec 2 --measure_fanout > tcp.txt
+            --loopback --clients 2 --duration_sec 2 --measure_fanout --max_inflight 4 > tcp.txt
           grep -E '^fanout generated=[1-9][0-9]* complete=[1-9]' tcp.txt
           grep -E '^resources .* payload_bytes=[1-9][0-9]* loopback_tx_bytes=[1-9]' tcp.txt
 

@@ -91,10 +91,14 @@ grpc::Status MarketDataServiceImpl::Stream(
   server_hello->add_capabilities("reset");
   server_hello->add_capabilities("watermark");
   server_hello->add_capabilities("generation");
+  server_hello->add_capabilities("delivery_window");
   publisher_.SendControl(client_id, hello);
 
   mdd::ClientMsg incoming;
+  bool first = true;
   while (stream->Read(&incoming)) {
+    if (first && incoming.has_hello()) connection->SetWindow(incoming.hello().max_inflight());
+    first = false;
     switch (incoming.payload_case()) {
       case mdd::ClientMsg::kHello: {
         if (incoming.hello().schema_version() > 1) {
@@ -103,6 +107,10 @@ grpc::Status MarketDataServiceImpl::Stream(
         }
         break;
       }
+      case mdd::ClientMsg::kConsumedThrough:
+        if (!connection->Acknowledge(incoming.consumed_through()))
+          publisher_.SendErrorToClient(client_id, "", "INVALID_RECEIPT", "invalid delivery id");
+        break;
       case mdd::ClientMsg::kSubscribe:
         HandleSubscribe(client_id, incoming.subscribe());
         break;

@@ -1,4 +1,4 @@
-"""Run the single-symbol in-process recovery study. Write one CSV row per trial."""
+"""Run single-symbol recovery trials and write one CSV row per trial."""
 
 import argparse
 import csv
@@ -18,12 +18,14 @@ CASES = [
 ]
 
 
-def trial(binary, case, run, transport):
+def trial(binary, case, run, transport, window=0):
     name, limit, drop, delay = case
     cmd = [binary, "--inprocess_config", ROOT / "docs/bench_configs/fanout_1x100_1k.json",
            "--measure_fanout", "--clients", "4", "--warmup_sec", "1", "--duration_sec", "3",
            "--queue_limit_per_instrument", str(limit), "--drop_every_n", str(drop),
            "--incremental_processing_delay_ms", str(delay), "--slow_clients", "1" if delay else "0"]
+    if window:
+        cmd.extend(["--max_inflight", str(window)])
     if transport == "loopback":
         cmd.append("--loopback")
     output = subprocess.check_output(cmd, text=True, timeout=30)
@@ -52,7 +54,7 @@ def trial(binary, case, run, transport):
         raise ValueError(f"inconsistent {name} trial\n{output}")
     if name == "blackout" and (int(counters["delivered"]) or not int(counters["resyncs"])):
         raise ValueError("blackout did not exercise recovery")
-    return dict(run=run, case=name, transport=transport, queue=limit, drop_every_n=drop,
+    return dict(run=run, case=name, transport=transport, max_inflight=window, queue=limit, drop_every_n=drop,
                 client0_delay_ms=delay, wall_ms=resources["wall_ms"], cpu_ms=resources["cpu_ms"],
                 payload_bytes=resources["payload_bytes"], snapshot_bytes=resources["snapshot_bytes"],
                 loopback_tx_bytes=resources.get("loopback_tx_bytes", ""),
@@ -65,14 +67,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "build/mdd_loadtest")
     parser.add_argument("--transport", choices=("inprocess", "loopback", "both"), default="inprocess")
+    parser.add_argument("--windows", action="store_true",
+                        help="compare 0, 1, 4 and 16 unacknowledged deliveries with one delayed reader")
     args = parser.parse_args()
     modes = ["inprocess", "loopback"] if args.transport == "both" else [args.transport]
     writer = None
-    for i in range(len(CASES)):
+    scenarios = [(case, 0) for case in CASES]
+    if args.windows:
+        scenarios = [(case, window) for case in CASES if case[0].startswith("slow_")
+                     for window in (0, 1, 4, 16)]
+    for i in range(len(scenarios)):
         # Each case occupies each position once.
-        for j, case in enumerate(CASES[i:] + CASES[:i]):
+        for j, (case, window) in enumerate(scenarios[i:] + scenarios[:i]):
             for mode in (modes if (i + j) % 2 == 0 else reversed(modes)):
-                row = trial(args.binary.resolve(), case, i + 1, mode)
+                row = trial(args.binary.resolve(), case, i + 1, mode, window)
                 if writer is None:
                     writer = csv.DictWriter(sys.stdout, fieldnames=row, lineterminator="\n")
                     writer.writeheader()

@@ -177,6 +177,7 @@ bool ClientSession::WriteInitialHandshake(
   mdd::ClientMsg hello;
   auto* payload = hello.mutable_hello();
   payload->set_schema_version(options_.schema_version);
+  payload->set_max_inflight(options_.max_inflight);
   payload->set_client_build_id(options_.client_build_id);
   payload->add_capabilities("snapshot_incremental_v1");
   payload->add_capabilities("resync");
@@ -274,13 +275,23 @@ void ClientSession::Run() {
     mdd::ServerMsg incoming;
     while (!stop_.load() && stream_active.load() && stream->Read(&incoming)) {
       watch.Received();
-      if ((incoming.has_snapshot() || incoming.has_incremental() || incoming.has_watermark()) &&
-          incoming.generation() == 0) {
-        if (callbacks_.on_error) callbacks_.on_error("MISSING_GENERATION");
+      const bool data =
+          incoming.has_snapshot() || incoming.has_incremental() || incoming.has_watermark();
+      if (data && (!incoming.generation() || (options_.max_inflight && !incoming.delivery_id()))) {
+        if (callbacks_.on_error)
+          callbacks_.on_error(!incoming.generation() ? "MISSING_GENERATION"
+                                                     : "MISSING_DELIVERY_ID");
         context.TryCancel();
         break;
       }
       HandleServerMessage(incoming);
+      // Acknowledge consumption even when the generation is stale or the
+      // message caused a resync. Only the apply engine advances book state.
+      if (data && options_.max_inflight) {
+        mdd::ClientMsg receipt;
+        receipt.set_consumed_through(incoming.delivery_id());
+        Enqueue(receipt);
+      }
     }
 
     {
