@@ -130,38 +130,56 @@ BookUpdate Simulator::GenerateBookUpdate(InstrumentState* state) {
   const int64_t tick = state->config.tick_size;
   const uint32_t max_level = std::max<uint32_t>(state->config.levels_per_side, 4);
   const int64_t ceiling = std::numeric_limits<int64_t>::max() - tick * max_level;
-  const int64_t step = std::max<int64_t>(1, static_cast<int64_t>(state->config.volatility * 10));
+  const double scaled_vol = std::max(0.0, state->config.volatility * 10.0);
+  const int64_t base_step = static_cast<int64_t>(std::floor(scaled_vol));
+  const double frac = scaled_vol - static_cast<double>(base_step);
+  std::bernoulli_distribution extra_step_dist(frac);
+  const int64_t step = base_step + (extra_step_dist(state->rng) ? 1 : 0);
   const int64_t direction = drift_dist(state->rng);
-  if (direction > 0 && step <= (ceiling - state->mid_price) / tick) {
+  if (step > 0 && direction > 0 && step <= (ceiling - state->mid_price) / tick) {
     state->mid_price += step * tick;
-  } else if (direction < 0 && step <= (state->mid_price - 1) / tick) {
+  } else if (step > 0 && direction < 0 && step <= (state->mid_price - 1) / tick) {
     state->mid_price -= step * tick;
   }
 
-  const bool can_remove = (side == Side::kBid && state->book.BidLevels() > 2) ||
-                          (side == Side::kAsk && state->book.AskLevels() > 2);
+  const auto best_bid = state->book.BestBid();
+  const auto best_ask = state->book.BestAsk();
+  const bool bid_blocked = !config_.allow_crossed_books && best_ask && *best_ask <= 0;
+  const Side effective_side = (is_bid && bid_blocked) ? Side::kAsk : side;
+  const bool effective_is_bid = (effective_side == Side::kBid);
+
+  const bool can_remove = (effective_side == Side::kBid && state->book.BidLevels() > 2) ||
+                          (effective_side == Side::kAsk && state->book.AskLevels() > 2);
   const bool do_remove = can_remove && action_dist(state->rng) < 20;
 
   if (do_remove) {
-    const int64_t price = side == Side::kBid ? PickPriceFromMap(state->book.Bids(), &state->rng)
-                                             : PickPriceFromMap(state->book.Asks(), &state->rng);
-    return BookUpdate{side, UpdateType::kRemove, price, 0};
+    const int64_t price = effective_is_bid ? PickPriceFromMap(state->book.Bids(), &state->rng)
+                                           : PickPriceFromMap(state->book.Asks(), &state->rng);
+    return BookUpdate{effective_side, UpdateType::kRemove, price, 0};
   }
 
   std::uniform_int_distribution<uint32_t> level_dist(1, max_level);
-  const int64_t offset = static_cast<int64_t>(level_dist(state->rng)) * tick;
-  int64_t price =
-      is_bid ? ClampPositive(state->mid_price - offset, tick) : state->mid_price + offset;
-  if (!config_.allow_crossed_books) {
-    // Anchor quotes to the moving reference, then cap at the opposite touch.
-    // Both sides retain at least one level throughout the simulation.
-    if (is_bid) {
-      price = std::min(price, state->book.BestAsk().value_or(price + tick) - tick);
-    } else {
-      price = std::max(price, state->book.BestBid().value_or(0) + tick);
+  const uint32_t level = level_dist(state->rng);
+  int64_t price = 0;
+  if (effective_is_bid) {
+    int64_t top_bid = state->mid_price - tick;
+    if (!config_.allow_crossed_books && best_ask) {
+      top_bid = std::min(top_bid, *best_ask - tick);
     }
+    const int64_t raw = top_bid - static_cast<int64_t>(level - 1) * tick;
+    if (!config_.allow_crossed_books && best_ask && *best_ask <= tick) {
+      price = std::max<int64_t>(0, raw);
+    } else {
+      price = ClampPositive(raw, tick);
+    }
+  } else {
+    int64_t top_ask = state->mid_price + tick;
+    if (!config_.allow_crossed_books && best_bid) {
+      top_ask = std::max(top_ask, *best_bid + tick);
+    }
+    price = top_ask + static_cast<int64_t>(level - 1) * tick;
   }
-  return BookUpdate{side, UpdateType::kUpsert, price, size_dist(state->rng)};
+  return BookUpdate{effective_side, UpdateType::kUpsert, price, size_dist(state->rng)};
 }
 
 mdd::Incremental Simulator::GenerateIncremental(const std::string& instrument_id) {
@@ -181,7 +199,6 @@ mdd::Incremental Simulator::GenerateIncremental(const std::string& instrument_id
 
   const uint64_t prev_seq = state.seq;
   state.seq++;
-  state.ticks++;
 
   mdd::Incremental incremental;
   incremental.set_instrument_id(instrument_id);

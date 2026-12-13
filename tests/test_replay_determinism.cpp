@@ -110,6 +110,45 @@ int TestVolatilityAffectsPricesWithoutCrossing() {
   return 0;
 }
 
+int TestLowVolatilityAndDepthStability() {
+  auto low_cfg = BuildRuntimeConfig();
+  low_cfg.instruments[0].volatility = 0.03;
+  low_cfg.instruments[0].levels_per_side = 30;
+  low_cfg.instruments[0].base_price = 50000;
+
+  auto high_cfg = low_cfg;
+  high_cfg.instruments[0].volatility = 0.08;
+
+  mdd::server::Simulator low_sim(low_cfg, 123);
+  mdd::server::Simulator high_sim(high_cfg, 123);
+
+  bool different = false;
+  for (int i = 0; i < 4000; ++i) {
+    const auto a = low_sim.GenerateIncremental("BTC-USD");
+    const auto b = high_sim.GenerateIncremental("BTC-USD");
+    if (a.updates(0).price() != b.updates(0).price()) different = true;
+  }
+  CHECK(different);
+
+  const auto snap = high_sim.BuildSnapshot("BTC-USD", 0);
+  CHECK(snap.bids_size() >= 10 && snap.asks_size() >= 10);
+  CHECK(snap.bids(0).price() < snap.asks(0).price());
+
+  // Minimum base_price and tick_size must remain valid and uncrossed.
+  auto edge_cfg = BuildRuntimeConfig();
+  edge_cfg.instruments[0].base_price = 1;
+  edge_cfg.instruments[0].tick_size = 1;
+  edge_cfg.instruments[0].levels_per_side = 4;
+  mdd::server::Simulator edge_sim(edge_cfg, 7);
+  for (int i = 0; i < 1000; ++i) {
+    (void)edge_sim.GenerateIncremental("BTC-USD");
+    const auto top = edge_sim.BuildSnapshot("BTC-USD", 1);
+    CHECK(top.bids_size() == 1 && top.asks_size() == 1);
+    CHECK(top.bids(0).price() >= 0 && top.bids(0).price() < top.asks(0).price());
+  }
+  return 0;
+}
+
 int TestDeterministicSequenceWithSeed() {
   const auto config = BuildRuntimeConfig();
   mdd::server::Simulator sim_a(config, 777);
@@ -291,6 +330,7 @@ int TestCorruptRecords() {
 
 int main() {
   if (TestVolatilityAffectsPricesWithoutCrossing() != 0) return 1;
+  if (TestLowVolatilityAndDepthStability() != 0) return 1;
   if (TestRecordingBoundaries() != 0) return 1;
   if (TestCorruptRecords() != 0) return 1;
   if (TestDeterministicSequenceWithSeed() != 0) return 1;

@@ -120,7 +120,8 @@ class HealthHttpServer {
       return;
     }
     if (request.rfind("GET /metrics", 0) == 0) {
-      WriteResponse(fd, 200, "OK", mdd::common::GlobalMetrics().ToPrometheusText());
+      WriteResponse(fd, 200, "OK", mdd::common::GlobalMetrics().ToPrometheusText(),
+                    "text/plain; version=0.0.4; charset=utf-8");
       return;
     }
     WriteResponse(fd, 404, "Not Found", "not found\n");
@@ -145,8 +146,17 @@ class HealthHttpServer {
         continue;
       }
 
+      timeval timeout{};
+      timeout.tv_sec = 1;
+      timeout.tv_usec = 0;
+      (void)::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+      (void)::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
       char buffer[2048];
-      const ssize_t received = ::recv(client_fd, buffer, sizeof(buffer) - 1, 0);
+      ssize_t received = -1;
+      do {
+        received = ::recv(client_fd, buffer, sizeof(buffer) - 1, 0);
+      } while (received < 0 && errno == EINTR);
       if (received > 0) {
         buffer[received] = '\0';
         HandleRequest(client_fd, std::string(buffer));
@@ -306,6 +316,7 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  std::signal(SIGPIPE, SIG_IGN);
   std::signal(SIGINT, HandleSignal);
   std::signal(SIGTERM, HandleSignal);
 
@@ -314,6 +325,7 @@ int main(int argc, char** argv) {
     std::string health_error;
     if (!health_server.Start(options.health_port, &health_error)) {
       std::cerr << "health endpoint error: " << health_error << "\n";
+      server->Shutdown();
       return 1;
     }
   }

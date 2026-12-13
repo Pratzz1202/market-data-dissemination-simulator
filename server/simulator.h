@@ -40,7 +40,6 @@ class Simulator {
     InstrumentRuntimeConfig config;
     OrderBook book;
     uint64_t seq = 0;
-    uint64_t ticks = 0;
     int64_t mid_price = 0;
     mutable std::mt19937_64 rng;
     // Instruments are independent; a single simulator-wide mutex would
