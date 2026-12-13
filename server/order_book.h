@@ -31,7 +31,6 @@ class OrderBook {
   bool ApplyBatch(const std::vector<BookUpdate>& updates, std::string* error = nullptr);
 
   void Clear();
-  void ClearSide(Side side);
   void Replace(const std::vector<Level>& bids, const std::vector<Level>& asks);
 
   std::vector<Level> TopBids(size_t depth) const;

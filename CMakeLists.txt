@@ -143,4 +143,8 @@ if(BUILD_TESTING)
   add_executable(test_config_loader tests/test_config_loader.cpp)
   target_link_libraries(test_config_loader PRIVATE mdd_server_lib)
   add_test(NAME test_config_loader COMMAND test_config_loader)
+
+  add_executable(test_recording tests/test_recording.cpp)
+  target_link_libraries(test_recording PRIVATE mdd_common)
+  add_test(NAME test_recording COMMAND test_recording)
 endif()

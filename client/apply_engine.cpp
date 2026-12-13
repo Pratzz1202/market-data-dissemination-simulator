@@ -147,15 +147,4 @@ std::optional<InstrumentState> ApplyEngine::GetState(const std::string& instrume
   return it->second;
 }
 
-std::vector<std::string> ApplyEngine::SubscribedInstruments() const {
-  std::lock_guard<std::mutex> lock(mu_);
-  std::vector<std::string> instruments;
-  for (const auto& [instrument_id, state] : states_) {
-    if (state.subscribed) {
-      instruments.push_back(instrument_id);
-    }
-  }
-  return instruments;
-}
-
 }  // namespace mdd::client

@@ -60,14 +60,6 @@ void OrderBook::Clear() {
   asks_.clear();
 }
 
-void OrderBook::ClearSide(Side side) {
-  if (side == Side::kBid) {
-    bids_.clear();
-  } else {
-    asks_.clear();
-  }
-}
-
 void OrderBook::Replace(const std::vector<Level>& bids, const std::vector<Level>& asks) {
   bids_.clear();
   asks_.clear();

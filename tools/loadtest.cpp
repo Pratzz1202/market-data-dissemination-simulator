@@ -637,6 +637,12 @@ int main(int argc, char** argv) {
     auto session = std::make_unique<mdd::client::ClientSession>(client_options);
 
     SessionStats* stats = &session_stats[i];
+    const size_t reserve_hint = std::min<size_t>(
+        100000, static_cast<size_t>(options.duration_sec + options.warmup_sec) * 4096);
+    stats->incremental_latencies_ns.reserve(reserve_hint);
+    if (options.measure_fanout) {
+      stats->trace.reserve(reserve_hint);
+    }
     mdd::client::ClientSessionCallbacks callbacks;
     callbacks.on_incremental = [&] {
       if (collecting.load(std::memory_order_relaxed)) {

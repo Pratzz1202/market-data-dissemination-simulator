@@ -42,8 +42,8 @@ class MetricsRegistry {
   void SetClientLagProvider(ClientLagProvider provider);
 
   // The incremental rate is derived from counter deltas between Snapshot()
-  // calls (windows shorter than 100ms reuse the previous value). The first
-  // call reports the average rate since registry construction.
+  // calls spaced at least 100ms apart (shorter windows reuse the previous value,
+  // starting at 0 until the first 100ms window elapses).
   MetricsSnapshot Snapshot() const;
   std::string ToPrometheusText() const;
 

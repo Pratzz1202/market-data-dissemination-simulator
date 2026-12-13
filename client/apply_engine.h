@@ -45,7 +45,6 @@ class ApplyEngine {
   void EndResync(const std::string& instrument_id);
 
   std::optional<InstrumentState> GetState(const std::string& instrument_id) const;
-  std::vector<std::string> SubscribedInstruments() const;
 
  private:
   mutable std::mutex mu_;

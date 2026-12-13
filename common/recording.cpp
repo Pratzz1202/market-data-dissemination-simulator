@@ -152,8 +152,10 @@ void RecordReader::Close() {
 
 std::optional<mdd::RecordedEvent> RecordReader::Next() {
   if (!in_.is_open() || failed_ || verified_) return std::nullopt;
-  if (legacy_ && in_.peek() == std::char_traits<char>::eof() && in_.eof() && !in_.bad())
+  if (legacy_ && in_.peek() == std::char_traits<char>::eof() && in_.eof() && !in_.bad()) {
+    if (count_ == 0) failed_ = true;
     return std::nullopt;
+  }
 
   std::string header(4, '\0');
   if (!in_.read(header.data(), static_cast<std::streamsize>(header.size()))) {
