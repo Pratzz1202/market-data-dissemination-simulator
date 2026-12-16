@@ -4,7 +4,7 @@ These are single observations for checking the experiment, not estimates of
 typical exchange performance. One trial per condition cannot quantify
 variation. Compilation, analysis and other tests overlapped some burst runs.
 The CPU numbers in particular need replication on a dedicated machine.
-No Linux or TCP results are mixed into these files.
+The [Linux TCP and netem runs](../linux-recovery/README.md) are reported separately.
 
 Four local in-process gRPC clients shared one synthetic instrument, a
 four-slot queue and a seed of 123. One client incurred 5 ms per incremental.

@@ -58,7 +58,9 @@ loopback --windows > build/windows.csv` to repeat the full TCP sweep.
 Run the [burst and recovery experiments](docs/experiments.md) with configurable
 snapshot work, bounded latency histograms, live CRC32C checks, optional
 queue conflation and cumulative receipts. The historical table above uses
-the earlier generator and delays only incremental messages.
+the earlier generator and delays only incremental messages. The
+[Linux recovery study](docs/linux-recovery/README.md) varies snapshot cost,
+queue capacity and outstanding deliveries independently.
 
 ## What happens if the last update goes missing?
 
@@ -102,8 +104,8 @@ Strict replay requires a complete MDD2 file. It checks framing, checksum,
 sequence continuity, snapshot consistency and final levels.
 
 The source generates aggregate price levels. It does not match orders.
-The experiments use in-process gRPC or TCP loopback with application-level
-loss injection.
+Experiments use in-process gRPC or TCP loopback. Application-level drops
+remove source messages. Linux netem impairs packets below TCP instead.
 They establish no latency bound for a network or a live exchange.
 The example uses insecure local transport.
 

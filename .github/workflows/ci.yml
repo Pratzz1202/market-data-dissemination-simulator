@@ -62,6 +62,11 @@ jobs:
             --depths 40 --multipliers 5 > costs.csv
           test "$(wc -l < costs.csv)" -eq 4
 
+      - name: Verify published recovery summary
+        run: |
+          python3 tools/summarize_recovery.py docs/linux-recovery/trials.csv > build/summary.csv
+          diff -u docs/linux-recovery/summary.csv build/summary.csv
+
       - name: TCP loopback smoke
         run: |
           ./build/mdd_loadtest --inprocess_config docs/bench_configs/fanout_1x100_1k.json \

@@ -133,4 +133,4 @@ or missing observations stay unknown. These are sampled indicators, not a
 causal diagnosis of coincident failures. Server metrics include loop age,
 delivery-window saturation and time spent writing. The stream timeout is separate.
 
-[Local pilot data and limitations](pilot/README.md)
+[Linux results and raw data](linux-recovery/README.md) · [Local pilot](pilot/README.md)
