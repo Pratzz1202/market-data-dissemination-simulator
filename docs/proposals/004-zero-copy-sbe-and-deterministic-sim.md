@@ -1,56 +1,56 @@
-# Proposal 004: Deterministic Fault-Injection Simulation and Bounded-Memory Telemetry
+# Proposal 004: Bounded-Memory Telemetry and Deterministic Fault-Injection Simulation
 
-## Summary and scope narrowing
+## Summary and phased order
 
-Prior drafts of this proposal bundled six unrelated architectural rewrites—shared serialized payloads with fixed-offset Protobuf patching, SBE wire encoding, unified hybrid order book storage, gRPC Callback reactors, deterministic simulation testing (DST), and bounded-memory histograms.
+This proposal replaces speculative architecture rewrites with two independent, sequentially prioritized engineering deliverables:
 
-This revision **splits out and scopes PR #7 exclusively to two independent, high-leverage engineering projects**:
+1. **Stage 1 — Bounded-Memory Latency Histograms (`tools/loadtest.cpp`)**: Implement first. Replace duration-proportional sample vectors with fixed-size logarithmic-linear histograms while keeping snapshot and incremental latency distributions cleanly separated.
+2. **Stage 2 — Single-Threaded Deterministic Simulation Testing (`DST`) Harness**: Implement second. Deterministically reproduce subscription races, lost updates, reconnect/backoff timing, watchdog timeout ordering, and recovery failures from one seed, while preserving real OS-thread in-process gRPC suites alongside DST.
 
-1. **Workstream A — Single-Threaded Deterministic Simulation Testing (`DST`) Harness**: Deterministically reproduce subscription races, lost updates, reconnect/backoff timing, watchdog timeout ordering, and recovery failures from a single seed.
-2. **Workstream B — Bounded-Memory Latency Histograms (`tools/loadtest.cpp`)**: Eliminate duration-proportional vector growth and hot-path allocation jitter during long or high-rate runs (`10k+ updates/s`).
-
-Shared payload serialization, SBE encoding, alternative/shared book storage, and gRPC Callback migration are **explicitly deferred** (documented below with technical rationale, including wire-format incompatibility of fixed-offset Protobuf varint patching).
+Shared serialized payload fan-out, SBE binary wire encoding, shared/hybrid book storage, and gRPC Callback migration remain **explicitly deferred** (documented below with technical rationale).
 
 ---
 
-## Workstream A: Single-Threaded Deterministic Simulation Testing (`DST`)
+## Stage 1: Constant-Memory Bounded Latency Telemetry (`HdrHistogram`)
+
+### Problem statement (`tools/loadtest.cpp:507-536`)
+
+`SessionStats` appends every latency observation into unbounded `std::vector<uint64_t>` buffers (`incremental_latencies_ns`, `snapshot_latencies_ns`) and calls `std::sort` in `Summarize` post-run. Speculative `reserve()` estimates fail cleanly whenever rates or durations exceed hardcoded caps and leave `snapshot_latencies_ns` unbounded.
+
+### Proposed design
+
+- Implement a compact fixed-memory logarithmic-linear histogram helper (`common/hdr_histogram.h`, following Gil Tene's sub-bucket structure: 3 significant digits / $\le 0.1\%$ relative bucket width over `[1 ns, 60 s]`).
+- **Maintain separate per-message-type distributions**: Each `SessionStats` holds **two independent histograms**—`incremental_histogram` and `snapshot_histogram`—so sparse full-book snapshot resets ($O(L)$ payloads) are never blended with steady-state incremental updates.
+- **Explicit zero and overflow edge-case semantics**:
+  - **Zero values (`value == 0`)**: Linear lowest sub-bucket unit resolution starts at `0 ns`, mapping `0` deterministically into bucket index `0` without unsigned bit-scan underflow (`std::bit_width(0)` guards).
+  - **Values exceeding `60 s` (`value > kMaxTrackableNs = 60'000'000'000`)**: Clamp the bucket write to the top representable bucket **and** increment a dedicated `uint64_t overflow_count` while updating exact observed `uint64_t max_value_ns` (also record true `min_value_ns`). Reports print `overflow_samples=<count>` and exact `max=<ns>` whenever `overflow_count > 0` so extreme stalls are never dropped or silently truncated.
+- Pre-allocate each `SessionStats` histogram once **before** warmup begins; post-stop aggregation merges bucket counts across worker threads in $O(\text{buckets})$ with zero `std::sort` and zero heap growth during measurement.
+- *(Pairwise `--measure_fanout` trace correlation (`SessionStats::trace`) captures per-`(instrument, seq)` cross-client timestamps and remains scoped separately from per-client latency histograms.)*
+
+---
+
+## Stage 2: Single-Threaded Deterministic Simulation Testing (`DST`)
 
 ### Problem statement
 
-While `Simulator` is deterministic per call sequence (`tests/test_replay_determinism.cpp`), end-to-end protocol tests (`tests/test_stream_lifecycle.cpp`, `tests/test_integration.cpp`) execute across real OS threads, `steady_clock::now()`, sockets, and gRPC scheduling. Races between `Subscribe`/`Unsubscribe`, `ResyncRequest`, `StreamWatch` ping timeouts, invalid-snapshot reconnect caps, and out-of-order queue drains require sleeps and can still flake under CI load rather than replaying deterministically from a seed.
+While `Simulator` is deterministic per call sequence (`tests/test_replay_determinism.cpp`), protocol integration and lifecycle suites (`tests/test_integration.cpp`, `tests/test_stream_lifecycle.cpp`) execute across real OS threads, `steady_clock::now()`, and in-process gRPC (`InProcessChannel`). Scheduling interleavings between `Subscribe`/`Unsubscribe`, `ResyncRequest`, `StreamWatch` timers, invalid-snapshot reconnect budgets, and queue drops cannot be reproduced deterministically from one seed.
 
 ### Research foundation
 
-- **FoundationDB & TigerBeetle Deterministic Simulation Testing (DST)**: Driving protocol state machines against a simulated event scheduler (`(virtual_ns, tie_break, actor)` min-heap), a single virtual clock, and one seeded PRNG allows deterministic reproduction of multi-actor network faults, clock jumps, and asymmetric slowdowns orders of magnitude faster than wall-clock integration tests.
+- **FoundationDB & TigerBeetle Deterministic Simulation Testing (DST)**: Driving real protocol state machines on one thread over a virtual clock, seeded PRNG, and deterministically ordered discrete-event scheduler replays complex distributed fault schedules in milliseconds.
 
 ### Proposed design
 
 1. **Minimal timing and transport seams**:
-   - Inject `IClock` (virtual steady/wall nanoseconds advancing strictly on simulated event delivery) into stream timing decisions and extract an in-memory bidirectional message pipe interface beneath `ClientConnection` / `ClientSession` state machines (`ApplyEngine`, delivery windows, generations, and reconnect state transitions).
-   - Keep `server::OrderBook` (`server/order_book.{h,cpp}`) and `client::OrderBookView` (`client/order_book_view.{h,cpp}`) strictly separate so independent client verification (`TestClientBookMatchesServerBook`) is never weakened by shared container code.
-2. **Seeded single-threaded fault injector (`SimWorld`)**:
-   - Events advance cleanly in virtual time with deterministic fault injection:
-     - dropped or delayed incremental/watermark frames,
-     - mid-stream disconnect before/during `ResyncRequest` and backoff cooldown,
-     - invalid, regressive, or truncated `Snapshot` payloads triggering bounded retry escalation,
-     - stalled server flush vs stalled client callback triggers for watchdog timeout ordering.
-   - Any failing invariant logs `(seed, step, event)` and replays identically in milliseconds on one thread.
-3. **Coexistence with live gRPC tests**: Real TCP/in-process gRPC suites (`test_integration`, `test_stream_lifecycle`) remain intact under ASan+UBSan to test kernel sockets, real threads, and gRPC serialization boundaries.
-
----
-
-## Workstream B: Constant-Memory Bounded Latency Telemetry (`HdrHistogram`)
-
-### Problem statement (`tools/loadtest.cpp:507-536`)
-
-`SessionStats` appends every sample into unbounded `std::vector<uint64_t>` buffers (`incremental_latencies_ns`, `snapshot_latencies_ns`) and calls `std::sort` in `Summarize` post-run. Speculative `reserve()` estimates cannot bound memory across long runs or varied event rates, still leave `snapshot_latencies_ns` unbounded, and risk capacity overflows when actual event volume exceeds arbitrary hardcoded hints.
-
-### Proposed design
-
-- Extract a standalone fixed-memory logarithmic-linear histogram helper (`common/hdr_histogram.h`, following Gil Tene's precision/sub-bucket design: 3 significant digits / ~0.1% relative bucket resolution across `[1 ns, 60 s]`).
-- Allocate one histogram struct per `SessionStats` **before** warmup begins (no hot-path heap allocations during warmup or measurement regardless of duration or update rate).
-- Merge per-client histograms in $O(\text{buckets})$ post-stop to compute `p50`, `p99`, `p999`, `max`, and sample counts cleanly without `std::sort`.
-- *(Note: Pairwise `--measure_fanout` trace correlation (`SessionStats::trace`) captures per-`(instrument, seq)` cross-client timestamps and should be bounded/streamed separately rather than conflated with percentile histograms.)*
+   - Inject `IClock` (virtual monotonic/wall nanoseconds) and an in-memory bidirectional endpoint abstraction beneath `ClientConnection` / `ClientSession` state machines (`ApplyEngine`, delivery windows, generations, and recovery state transitions).
+   - Keep `server::OrderBook` (`server/order_book.{h,cpp}`) and `client::OrderBookView` (`client/order_book_view.{h,cpp}`) completely separate implementations so independent client verification (`TestClientBookMatchesServerBook`) is never weakened by shared container code.
+2. **Strict total event ordering in `SimWorld`**:
+   - Represent scheduled simulator events as `(uint64_t virtual_ns, uint64_t seq_id, EventFn)` inside the min-heap scheduler, where `seq_id` increases strictly (`next_seq_id_++`) on every enqueue.
+   - Ordering lexicographically by `(virtual_ns, seq_id)` (FIFO on ties at identical `virtual_ns`) establishes a **strict total order**, preventing standard-library `priority_queue` heap instability or nondeterministic tie-breaking across platforms when two actors schedule events at the exact same timestamp.
+3. **Seeded fault injection**:
+   - Deterministically inject dropped/reordered/delayed frames, mid-resync disconnects, invalid/regressive snapshots, blocked user callbacks, watchdog expirations, and virtual clock steps. Failing runs print `(seed, virtual_ns, seq_id)` for exact one-seed replay.
+4. **Coexistence with real concurrency and TCP tests**:
+   - Retain existing multi-threaded **in-process gRPC** suites (`test_integration`, `test_stream_lifecycle`) under ASan+UBSan to continue verifying mutex locking, condition-variable wakeups, thread teardown, and gRPC state transitions, alongside `--loopback` TCP socket benchmarks (`mdd_loadtest --loopback`, `tools/recovery_study.py`). DST complements—never replaces—real OS-thread concurrency coverage.
 
 ---
 
@@ -58,18 +58,17 @@ While `Simulator` is deterministic per call sequence (`tests/test_replay_determi
 
 | Deferred rewrite | Why deferred from active scope |
 | --- | --- |
-| **Protobuf "16-byte fixed-offset patching" + `shared_ptr` fan-out** | **Protocol incompatibility**: `generation = 8` and `delivery_id = 9` in `ServerMsg` (`proto/mdd.proto:122-123`) are `uint64` Protobuf **LEB128 varints** (1–10 value bytes + tag), not fixed 8-byte fields. They cannot be patched at fixed `[0..15]` offsets inside standard Protobuf wire framing without breaking compatibility or replacing the outer envelope. Moreover, encoding once still leaves $O(N)$ queue/socket fan-out, and shared atomic `shared_ptr` control blocks introduce cache-line contention unless profiling proves Protobuf encoding is the bottleneck. |
-| **SBE binary wire codec** | Defer until flamegraphs isolate wire serialization overhead from gRPC HTTP/2 framing and scheduling delays. |
-| **Shared hybrid flat + tail `OrderBook` storage** | (1) Unifying `OrderBook` and `OrderBookView` compromises independent server-vs-client state verification; (2) configured `levels_per_side` does not bound future active price levels as `mid_price` drifts away from stale opposite-side levels, so initial depth does not prevent runtime allocations cleanly. |
-| **gRPC Callback API (`ServerBidiReactor`) & unmeasured `30%` target** | Switching sync reader/writer threads to async callbacks does not automatically bound thread execution to core count or lower tail latency (gRPC EventEngine executors, serialization locks, and flow control dominate). Any transport refactor requires isolated A/B profiling rather than a multi-system bundle or speculative `%` claims. |
+| **Protobuf "16-byte fixed-offset patching" + `shared_ptr` fan-out** | **Protocol incompatibility**: `generation = 8` and `delivery_id = 9` in `ServerMsg` (`proto/mdd.proto:122-123`) are `uint64` Protobuf **LEB128 varints** (1–10 value bytes + tag), not fixed 8-byte fields. They cannot be patched at fixed `[0..15]` offsets inside standard Protobuf framing without breaking wire compatibility. Moreover, encoding once still leaves $O(N)$ queue/socket fan-out, and shared atomic `shared_ptr` control blocks add refcount contention without profiler proof that serialization is the bottleneck. |
+| **SBE binary wire codec** | Defer until flamegraphs separate Protobuf encode CPU from HTTP/2 framing, mutex contention, and scheduling delays. |
+| **Shared hybrid flat + tail `OrderBook` storage** | (1) Unifying `OrderBook` and `OrderBookView` compromises independent server-vs-client state verification; (2) configured `levels_per_side` does not bound active future levels when `mid_price` drifts away from stale opposite levels. |
+| **gRPC Callback API (`ServerBidiReactor`) & speculative `%` targets** | Moving from sync reader/writer threads to callbacks does not guarantee core-count execution or lower tail latency (gRPC EventEngine executors, locks, and flow control still govern concurrency); any transport refactor must follow isolated A/B profiling rather than unmeasured `%` targets. |
 
 ---
 
 ## Independent evaluation plans
 
-1. **Workstream A (DST harness)**:
-   - Execute 1,000+ seeded deterministic fault runs inside `ctest` (< 5s runtime) covering subscription/unsubscription races, lost incrementals, watchdog timeout ordering, and invalid-snapshot reconnect bounds.
-   - Falsification: Every injected fault must deterministically reproduce on retry with exact sequence/book parity or explicit terminal error code, and detect intentionally introduced protocol bugs reliably.
-2. **Workstream B (`HdrHistogram` in `mdd_loadtest`)**:
-   - Verify bounded bucket accuracy against exact `std::sort` percentiles across synthetic and live runs (max relative error $\le 0.2\%$ at 3 significant digits).
-   - Run 60-second `10,000 updates/s` benchmark and verify zero hot-path latency vector reallocations and flat RSS growth from latency sample tracking after warmup.
+1. **Stage 1 (`HdrHistogram` in `mdd_loadtest`)**:
+   - Unit-test boundary inputs (`0`, `1`, mid-range values, `kMaxTrackableNs`, and `kMaxTrackableNs + 1'000'000'000`), verifying exact `overflow_samples` and `max_value_ns` reporting and $\le 0.2\%$ relative quantile error against exact `std::sort`.
+   - Verify separate `incremental` and `snapshot` summaries and zero latency-buffer heap growth during a 60-second `10,000 updates/s` benchmark.
+2. **Stage 2 (`DST` harness)**:
+   - Execute 1,000+ seeded single-threaded fault runs (`< 5s` in `ctest`) covering same-timestamp tie-breaking determinism, disconnect-before-recovery budgets, watchdog timeout ordering, and silent-drop recovery alongside existing multi-threaded in-process gRPC tests under ASan+UBSan.
