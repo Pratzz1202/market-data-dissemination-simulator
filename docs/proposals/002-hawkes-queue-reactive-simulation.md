@@ -1,69 +1,65 @@
-# Proposal 002: Hawkes Microburst Pacing, Queue-Reactive Order Flow, and Coordinated-Omission Timestamps
+# Proposal 002: Intended-Schedule Latency Measurement and Controlled Burst Workloads
 
 ## Problem statement
 
-The live simulation loop has three blind spots that conceal realistic feed-handler failure modes:
+Two distinct measurement and workload limitations remain in the simulation loop (`server/market_data_service.cpp:240-307` and `server/simulator.cpp:190`):
 
-1. **Constant-rate periodic arrivals (`server/market_data_service.cpp:241-263`)**: `RunInstrumentLoop` schedules updates at a fixed interval `next += period` (e.g., 1.000 ms for `1,000 updates/s`). At steady state, a fast client with `queue_limit_per_instrument = 4` never observes transient microburst overflows, even though real exchange traffic clusters orders-of-magnitude above mean rate during sweeps, quote updates, and macro releases.
-2. **Spatially uniform book mutations (`server/simulator.cpp:141-165`)**: Removals sample uniformly across all price levels (`PickPriceFromMap`), upserts sample uniformly across `[1, levels_per_side]`, every incremental contains exactly one `LevelDelta`, and order sizes are independent of inside spread or queue depth. There are no aggressive market-order sweeps that clear multiple price levels atomically, even though `proto/mdd.proto` already supports `repeated LevelDelta updates = 4;`.
-3. **Post-lock Coordinated Omission on timestamps (`server/simulator.cpp:190`, `server/market_data_service.cpp:256-263`)**: `Simulator::GenerateIncremental` stamps `server_timestamp_ns = common::NowNs()` *after* `sleep_until` wakeup jitter and *after* acquiring `publish_mu`. Under thread contention or `HandleSubscribe` stalls, the delay between a scheduled event deadline and actual generation is excluded from `incremental_latency_ns` and `book_age_ns`.
+1. **Coordinated Omission in generation timestamps (`server/simulator.cpp:190`, `server/market_data_service.cpp:251-263`)**: `RunInstrumentLoop` paces updates against a `steady_clock` deadline `next += period`, then calls `Simulator::GenerateIncremental`, which assigns `server_timestamp_ns = common::NowNs()` (`system_clock`, `common/logging.cpp:92-96`) *after* `sleep_until` wakeup jitter and *after* acquiring `publish_mu` (contended by `HandleSubscribe`, `HandleUnsubscribe`, and `HandleResync` on lines `159`, `191`, and `214`). Any delay between scheduled generation time and lock acquisition is hidden from client latency metrics.
+2. **Metronome-only arrival traffic (`server/market_data_service.cpp:241-244`)**: `RunInstrumentLoop` fires at constant `1e9 / updates_per_sec` intervals. At steady rate, small per-instrument queues never experience short arrival bursts unless a separate burst schedule is tested.
 
-## Research foundation
+Prior drafts of this proposal bundled intended-schedule timestamps with self-exciting Hawkes arrivals and queue-reactive power-law order flow. That coupling mixed unrelated hypotheses, introduced uncalibrated microstructure parameters, reused one RNG across arrivals and book state, and risked unbounded per-event rejection work. This revision separates out the two concrete prerequisites—latency decomposition and controlled burst pacing—and explicitly defers Hawkes and queue-reactive simulation until simpler experiments establish a need.
 
-- **Cont, Stoikov, & Talreja (*Operations Research*, 2010, *A Stochastic Model for Order Book Dynamics*)**: Limit order arrival intensity decays as a power law in tick distance $i$ from the opposite best quote, $\lambda(i) = k i^{-\alpha}$ with empirical $\alpha \in [1.5, 2.0]$, concentrating liquidity formation and churn near the top of book rather than uniformly across 30–40 levels.
-- **Huang, Lehalle, & Rosenbaum ([arXiv:1312.0563](https://arxiv.org/abs/1312.0563), *JASA* 2015, *Simulating and analyzing order book data: The queue-reactive model*)**: Arrival, cancellation, and market-order intensities depend explicitly on current queue depth at the inside levels and reference price state; deeper top-of-book queues dampen aggressive consumption and attract cancellations.
-- **Bacry, Mastromatteo, & Muzy ([arXiv:1502.04592](https://arxiv.org/abs/1502.04592), *Hawkes processes in finance*)**: High-frequency order flows exhibit self- and mutually-exciting temporal clustering modeled by a point process with intensity $\lambda(t) = \mu + \sum_{t_i < t} \alpha e^{-\beta (t - t_i)}$. With an exponential kernel, the branching ratio $n = \alpha / \beta < 1$ guarantees stationarity with mean rate $\mathbb{E}[\lambda] = \mu / (1 - n)$ and supports exact $O(1)$ recursive state updates via Ogata's thinning algorithm.
-- **Gil Tene (*How NOT to Measure Latency*) & Tyler Treat ([Benchmarking Message Queue Latency](https://bravenewgeek.com/benchmarking-message-queue-latency/))**: Measuring latency from when a blocked/contended generator finally executes rather than from its intended schedule time hides tail stalls (**Coordinated Omission**).
+## Research context
+
+- **Gil Tene (*How NOT to Measure Latency*) & Tyler Treat ([Benchmarking Message Queue Latency](https://bravenewgeek.com/benchmarking-message-queue-latency/))**: Timestamping an item only after a contendable generator acquires locks omits upstream scheduling and blocking delays (**Coordinated Omission**). Recording the *intended* deadline separately from the *actual* emission timestamp exposes upstream generator stalls without corrupting transport timing.
+- **Deferred literature (for future controlled study only)**: Self-exciting point processes (**Bacry, Mastromatteo, & Muzy, [arXiv:1502.04592](https://arxiv.org/abs/1502.04592)**), power-law limit-order placement (**Cont, Stoikov, & Talreja, *Operations Research* 2010**), and queue-reactive flow (**Huang, Lehalle, & Rosenbaum, [arXiv:1312.0563](https://arxiv.org/abs/1312.0563)**).
 
 ## Proposed design
 
-### 1. Deterministic $O(1)$ Hawkes arrival scheduler (`Simulator` + `RunInstrumentLoop`)
+### 1. Intended-schedule timestamp separation
 
-Add optional arrival configuration to `InstrumentDefinition` in `proto/mdd.proto`:
+Add an optional field `uint64 intended_timestamp_ns = 6;` to `Incremental` in `proto/mdd.proto`:
 
-```protobuf
-enum ArrivalModel {
-  ARRIVAL_PERIODIC = 0;     // preserves existing fixed-period pacing
-  ARRIVAL_HAWKES = 1;       // self-exciting bursts at matched long-run updates_per_sec
-}
-```
+- At loop entry in `RunInstrumentLoop`, capture `start_steady = Clock::now()` alongside `start_wall_ns = common::NowNs()`. Before sleeping or taking `publish_mu`, compute the event's scheduled emission time `intended_ns = start_wall_ns + duration_ns(next - start_steady)` (holding a single loop-relative wall epoch, avoiding direct steady-vs-wall subtraction).
+- `Simulator::GenerateIncremental` continues setting `server_timestamp_ns = common::NowNs()` under `publish_mu` right after generating the update.
+- `ClientSession` / `mdd_loadtest` reports three distinct distributions cleanly:
+  - **Generator scheduling delay**: `server_timestamp_ns - intended_timestamp_ns` (measures OS wakeup jitter + `publish_mu` contention + loop backlog)
+  - **Delivery and processing latency**: `applied_ns - server_timestamp_ns` (measures queueing, gRPC serialization/transport, and client callback time)
+  - **End-to-end latency**: `applied_ns - intended_timestamp_ns`
 
-- Parameterize by `(updates_per_sec, branching_ratio n in [0, 0.9), decay_hz beta)` with baseline rate $\mu = \text{updates\_per\_sec} \cdot (1 - n)$ and jump $\alpha = n \cdot \beta$.
-- Maintain `(double intensity, uint64_t virtual_ns)` inside `Simulator::InstrumentState` (drawn strictly from `state->rng`), computing the next inter-arrival interval $\Delta t$ via Ogata's thinning in $O(1)$ per event:
-  - Decaying intensity $\lambda(t + s) = \mu + (\lambda(t) - \mu) e^{-\beta s}$.
-  - Candidate step $s \sim \text{Exp}(\lambda_{\max})$, accept with probability $\lambda(t + s) / \lambda_{\max}$; on accept, update $\lambda \leftarrow \lambda(t + s) + \alpha$.
-- `RunInstrumentLoop` sleeps until `start_time + offset_ns` where `offset_ns` advances by the deterministic $\Delta t$ schedule. Because randomness comes solely from `state->rng`, two runs with the same seed share the exact same arrival schedule and message stream while testing real burst absorption.
+*(Note: Because `server_timestamp_ns` and `intended_timestamp_ns` both derive from wall time across one host process during loopback tests, wall-clock NTP steps are detectable when `server_timestamp_ns < intended_timestamp_ns` or can be avoided on single-host tests via an optional monotonic baseline; cross-host skew remains out of scope for same-host benchmarking.)*
 
-### 2. Distance-weighted and queue-reactive multi-delta sweeps
+### 2. Independently-seeded controlled burst workloads
 
-Add an optional `OrderFlowModel` (`FLOW_UNIFORM = 0`, `FLOW_QUEUE_REACTIVE = 1`):
+Instead of immediately implementing stochastic Hawkes thinning, test queue absorption and tail latency using a deterministic **piecewise-constant microburst schedule** driven completely independently of book state:
 
-- **Power-law placement**: Sample tick distance $i \in [1, L]$ proportional to $i^{-\alpha}$ (default $\alpha = 1.7$, precomputed static CDF table per `InstrumentState` at construction so hot-path sampling is $O(\log L)$ or $O(1)$ via alias table with zero allocations).
-- **Queue-reactive market-order sweeps**: With probability weighted by top-of-book imbalance / thin opposite depth, emit a single atomic `Incremental` containing multiple `LevelDelta` updates (`DELTA_OP_REMOVE` on consumed levels + optional `DELTA_OP_UPSERT` residual size on the partially filled level).
-- **Invariant preserved**: `OrderBook::ApplyBatch` and client `OrderBookView::ApplyIncremental` already validate and apply multi-delta `Incremental` messages atomically under `publish_mu_`, so replay determinism and `TestClientBookMatchesServerBook` remain intact.
+- Configure optional periodic bursts in `InstrumentConfig`: `(updates_per_sec, burst_multiplier, burst_duration_ms, burst_period_ms)` — with `burst_multiplier = 1` preserving exact periodic behavior.
+- If randomized inter-arrival jitter is enabled (e.g., Poisson or two-state Markov-modulated Poisson arrivals matching target mean rate), give arrival pacing its own dedicated RNG (`schedule_rng_`) separate from `InstrumentState::rng`, so changing arrival timing **never alters** the sequence of simulated book price/size mutations for a given `seed`.
+- Compare queue behavior neutrally across `queue_limit_per_instrument` $\in \{4, 16, 64, 256\}$ and `max_inflight` $\in \{0, 1, 4, 16\}$ without requiring overflows as an experiment pass condition.
 
-### 3. Intended-schedule timestamps to eliminate generator Coordinated Omission
+## Explicitly deferred scope (and rationale)
 
-Add `uint64 intended_timestamp_ns = 6;` to `mdd.proto`'s `Incremental` (optional, backward compatible):
+| Deferred feature | Reason for deferral |
+| --- | --- |
+| Hawkes exponential thinning scheduler | Even with an $O(1)$ recursive intensity formula per candidate draw, Ogata's thinning uses random rejection steps so work per *accepted* event is bounded only up to a fallback cap rather than strictly constant; in addition, prior drafts specified inconsistent branching-ratio caps (`0.90` vs `0.95`) without calibrating burstiness to a real workload. |
+| Power-law level placement ($\alpha = 1.7$) | Choosing an exponent without empirical calibration against target exchange order-book data injects arbitrary microstructure assumptions into dissemination benchmarks. |
+| Queue-reactive multi-delta sweeps | Conditioning order flow on simulated book depth couples book state changes to arrival timing before simple deterministic microbursts isolate transport and queueing effects. |
 
-- `RunInstrumentLoop` passes the wall-clock equivalent of its scheduled deadline (`intended_ns`) into `GenerateIncremental`, while `server_timestamp_ns` continues recording actual generation time after `publish_mu_`.
-- `mdd_loadtest` reports both:
-  - Transport + client latency (`applied_ns - server_timestamp_ns`), and
-  - End-to-end service latency (`applied_ns - intended_timestamp_ns`), exposing server lock stalls and pacing lag under CPU saturation.
+Revisit Hawkes or queue-reactive traffic only if deterministic microburst schedules fail to differentiate feed-handler policies or once empirical venue trace calibration is added.
 
 ## Failure modes and edge cases
 
 | Edge case | Mitigation |
 | --- | --- |
-| Hawkes branching ratio $n \ge 1$ | `ValidateConfig` rejects `hawkes_branching_ratio < 0.0` or `>= 0.95` (non-stationary blow-up). |
-| Thinning loop unbounded iterations | Cap per-step rejection draws or bound $\alpha / \beta$; for $n < 0.95$ expected acceptance per candidate is bounded. |
-| Sweep empties an entire side of the book | Clamp sweep depth to leave at least 1 level when `!allow_crossed_books`, or replenish inside spread on next tick. |
-| Bursts saturate `sleep_until` pacing | `intended_timestamp_ns` records exact backlog lag rather than concealing burst stalls. |
+| Burst backlog falls far behind wall time | Catch-up bound on `next`: cap accumulated ticks behind `now` or report rising `generator_scheduling_delay` explicitly while preserving catch-up observability. |
+| Legacy server without `intended_timestamp_ns` (`0`) | `mdd_loadtest` omits `generator_scheduling_delay` / `end_to_end` stats cleanly when `intended_timestamp_ns == 0` instead of subtracting `0`. |
+| Clock step shifts `common::NowNs()` backward | Clamp subtraction to signed/non-negative checks and count negative deltas as `clock_backward_anomalies` rather than unsigned underflow (`uint64_t` wraparound). |
 
 ## Evaluation plan
 
-1. **Same-mean burst stress test**: Run `fanout_1x100_1k.json` at `1,000 updates/s` long-run mean comparing `ARRIVAL_PERIODIC` vs `ARRIVAL_HAWKES` ($n = 0.7$, $\beta = 200\text{ s}^{-1}$) with 4 fast readers and `queue_limit_per_instrument` $\in \{4, 16, 64, 256\}$.
-2. **Falsification criteria**:
-   - Observed empirical mean rate under `ARRIVAL_HAWKES` stays within $\pm 5\%$ of `1,000/s` over 30s while inter-arrival variance exceeds Poisson (`CV > 1.5`).
-   - `queue=4` exhibits nonzero burst overflows on fast readers under `ARRIVAL_HAWKES` whereas `ARRIVAL_PERIODIC` stays at `0`, demonstrating sensitivity to queue sizing hidden by metronome traffic.
-   - Multi-delta sweep increments pass `mdd_replay --strict` and byte-identical client-vs-server verification over 10,000 updates.
+1. **Schedule decomposition experiment (`mdd_loadtest` + injected lock stall)**:
+   - Run `1,000 updates/s` periodic traffic while injecting periodic `Subscribe`/`ResyncRequest` storms that hold `publish_mu` (e.g., 5–10 ms bursts).
+   - Verify **delivery & processing latency** (`applied_ns - server_timestamp_ns`) remains unchanged while **generator scheduling delay** (`server_timestamp_ns - intended_timestamp_ns`) directly surfaces the lock stalls previously hidden by Coordinated Omission.
+2. **RNG independence & neutral burst sweep**:
+   - Verify identical book state sequences (`seq`, `Side`, `price`, `size`) across periodic vs bursty schedules at the same `seed`.
+   - Measure `p50`/`p99`/`p999` across the three latency components, `backpressure_drops`, `superseded`, and `book_age_ns` across `queue` $\in \{4, 16, 64, 256\}$ under `burst_multiplier` $\in \{1, 4, 10\}$ with zero premature assumptions about which queue size must overflow.
