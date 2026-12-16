@@ -37,6 +37,7 @@ class ApplyEngine {
   void OnUnsubscribed(const std::string& instrument_id);
 
   bool OnSnapshot(const mdd::Snapshot& snapshot);
+  std::optional<uint64_t> LastSeq(const std::string& instrument_id) const;
   ApplyResult OnIncremental(const mdd::Incremental& incremental);
 
   ApplyResult OnWatermark(const mdd::Watermark& watermark) const;
