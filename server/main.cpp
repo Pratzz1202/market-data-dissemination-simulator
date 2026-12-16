@@ -1,24 +1,18 @@
-#include <arpa/inet.h>
 #include <grpcpp/grpcpp.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <csignal>
-#include <cstring>
 #include <iostream>
 #include <memory>
 #include <string>
-#include <string_view>
 #include <thread>
 
 #include "common/config_loader.h"
 #include "common/logging.h"
 #include "common/metrics.h"
 #include "common/parse.h"
+#include "server/health_server.h"
 #include "server/instrument_config.h"
 #include "server/market_data_service.h"
 
@@ -39,174 +33,6 @@ struct CliOptions {
   std::string server_build_id = "mdd_server_1.0";
   std::string log_level = "info";
   bool help = false;
-};
-
-class HealthHttpServer {
- public:
-  HealthHttpServer() = default;
-  ~HealthHttpServer() { Stop(); }
-
-  bool Start(uint16_t port, std::string* error) {
-    if (running_.exchange(true)) {
-      return true;
-    }
-
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-      running_.store(false);
-      if (error != nullptr) {
-        *error = "failed to create health socket";
-      }
-      return false;
-    }
-
-    const int one = 1;
-    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(port);
-
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-      if (error != nullptr) {
-        *error = "failed to bind health endpoint on port " + std::to_string(port);
-      }
-      ::close(fd);
-      running_.store(false);
-      return false;
-    }
-
-    if (::listen(fd, 64) < 0) {
-      if (error != nullptr) {
-        *error = "failed to listen on health endpoint";
-      }
-      ::close(fd);
-      running_.store(false);
-      return false;
-    }
-
-    listen_fd_.store(fd);
-    thread_ = std::thread([this] { RunLoop(); });
-    return true;
-  }
-
-  void Stop() {
-    if (!running_.exchange(false)) {
-      return;
-    }
-    const int fd = listen_fd_.exchange(-1);
-    if (fd >= 0) {
-      ::shutdown(fd, SHUT_RDWR);
-      ::close(fd);
-    }
-    if (thread_.joinable()) {
-      thread_.join();
-    }
-  }
-
- private:
-  static bool SendAll(int fd, std::string_view data) {
-    size_t sent = 0;
-    while (sent < data.size()) {
-      const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, 0);
-      if (n < 0) {
-        if (errno == EINTR) continue;
-        return false;
-      }
-      if (n == 0) return false;
-      sent += static_cast<size_t>(n);
-    }
-    return true;
-  }
-
-  static void WriteResponse(int fd, int status_code, const std::string& status_text,
-                            const std::string& body,
-                            const std::string& content_type = "text/plain") {
-    const std::string response = "HTTP/1.1 " + std::to_string(status_code) + " " + status_text +
-                                 "\r\nContent-Type: " + content_type +
-                                 "\r\nContent-Length: " + std::to_string(body.size()) +
-                                 "\r\nConnection: close\r\n\r\n" + body;
-    (void)SendAll(fd, response);
-  }
-
-  static void HandleRequest(int fd, const std::string& request) {
-    const size_t line_end = request.find_first_of("\r\n");
-    const std::string_view line = line_end == std::string::npos
-                                      ? std::string_view(request)
-                                      : std::string_view(request).substr(0, line_end);
-    const size_t first_space = line.find(' ');
-    const size_t second_space = first_space == std::string_view::npos
-                                    ? std::string_view::npos
-                                    : line.find(' ', first_space + 1);
-    if (first_space == std::string_view::npos || second_space == std::string_view::npos) {
-      WriteResponse(fd, 400, "Bad Request", "bad request\n");
-      return;
-    }
-    const std::string_view method = line.substr(0, first_space);
-    std::string_view target = line.substr(first_space + 1, second_space - first_space - 1);
-    const size_t query = target.find('?');
-    if (query != std::string_view::npos) {
-      target = target.substr(0, query);
-    }
-    if (method == "GET" && (target == "/healthz" || target == "/readyz")) {
-      WriteResponse(fd, 200, "OK", "ok\n");
-      return;
-    }
-    if (method == "GET" && target == "/metrics") {
-      WriteResponse(fd, 200, "OK", mdd::common::GlobalMetrics().ToPrometheusText(),
-                    "text/plain; version=0.0.4; charset=utf-8");
-      return;
-    }
-    WriteResponse(fd, 404, "Not Found", "not found\n");
-  }
-
-  void RunLoop() {
-    while (running_.load()) {
-      const int fd = listen_fd_.load();
-      if (fd < 0) {
-        break;
-      }
-      sockaddr_in client_addr{};
-      socklen_t client_len = sizeof(client_addr);
-      const int client_fd = ::accept(fd, reinterpret_cast<sockaddr*>(&client_addr), &client_len);
-      if (client_fd < 0) {
-        if (errno == EINTR) {
-          continue;
-        }
-        if (!running_.load()) {
-          break;
-        }
-        continue;
-      }
-
-      timeval timeout{};
-      timeout.tv_sec = 1;
-      timeout.tv_usec = 0;
-      if (::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
-          ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0) {
-        mdd::common::Logger::Instance().Log("health_socket_option_failed",
-                                            {{"errno", mdd::common::ToString(errno)}});
-        ::close(client_fd);
-        continue;
-      }
-
-      char buffer[2048];
-      ssize_t received = -1;
-      do {
-        received = ::recv(client_fd, buffer, sizeof(buffer) - 1, 0);
-      } while (received < 0 && errno == EINTR);
-      if (received > 0) {
-        buffer[received] = '\0';
-        HandleRequest(client_fd, std::string(buffer));
-      }
-      ::close(client_fd);
-    }
-  }
-
-  std::atomic<bool> running_{false};
-  std::atomic<int> listen_fd_{-1};
-  std::thread thread_;
 };
 
 bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
@@ -359,7 +185,8 @@ int main(int argc, char** argv) {
   std::signal(SIGINT, HandleSignal);
   std::signal(SIGTERM, HandleSignal);
 
-  HealthHttpServer health_server;
+  mdd::server::HealthHttpServer health_server(
+      [] { return mdd::common::GlobalMetrics().ToPrometheusText(); });
   if (options.health_port > 0) {
     std::string health_error;
     if (!health_server.Start(options.health_port, &health_error)) {

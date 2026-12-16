@@ -1,13 +1,21 @@
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <string>
+#include <thread>
 
 #include "common/config_loader.h"
 #include "common/logging.h"
+#include "server/health_server.h"
 #include "server/instrument_config.h"
+#include "server/simulator.h"
 #include "tests/test_util.h"
 
 namespace {
@@ -126,12 +134,132 @@ int TestJsonLoading() {
   return 0;
 }
 
+int TestSyntheticExpansionAndBounds() {
+  std::string error;
+
+  // basePrice = INT64_MAX - 99 passes single-instrument validation, but expanding to 2
+  // synthetic instruments with stride +100 would overflow int64_t and must fail cleanly.
+  mdd::InstrumentsConfig overflow_proto;
+  auto* inst = overflow_proto.add_instruments();
+  inst->set_instrument_id("EDGE");
+  inst->set_publish_depth(1);
+  inst->set_levels_per_side(4);
+  inst->set_tick_size(1);
+  inst->set_base_price(std::numeric_limits<int64_t>::max() - 99);
+  CHECK(mdd::common::ValidateConfig(overflow_proto, &error));
+
+  auto runtime = mdd::server::BuildRuntimeConfig(overflow_proto);
+  CHECK(mdd::server::ExpandSyntheticInstruments(1, &runtime, &error));
+  CHECK(!mdd::server::ExpandSyntheticInstruments(2, &runtime, &error));
+
+  // Reducing base_price by one avoids i*100 overflow but still overflows base_price + levels*tick.
+  overflow_proto.mutable_instruments(0)->set_base_price(std::numeric_limits<int64_t>::max() - 100);
+  runtime = mdd::server::BuildRuntimeConfig(overflow_proto);
+  CHECK(!mdd::server::ExpandSyntheticInstruments(2, &runtime, &error));
+
+  // Largest base_price where both synthetic instruments fit within INT64_MAX - levels*tick
+  // succeeds.
+  overflow_proto.mutable_instruments(0)->set_base_price(std::numeric_limits<int64_t>::max() - 104);
+  runtime = mdd::server::BuildRuntimeConfig(overflow_proto);
+  CHECK(mdd::server::ExpandSyntheticInstruments(2, &runtime, &error));
+  CHECK(runtime.instruments.size() == 2);
+  mdd::server::Simulator sim(runtime, 42);
+  (void)sim.GenerateIncremental("EDGE-002");
+  return 0;
+}
+
+std::string ExchangeOverSocketPair(const std::function<void(int)>& writer) {
+  int fds[2]{-1, -1};
+  if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+    return "";
+  }
+  const int server_fd = fds[0];
+  const int client_fd = fds[1];
+
+  std::thread server_thread([server_fd] {
+    (void)mdd::server::HealthHttpServer::ServeClient(server_fd,
+                                                     [] { return "mdd_test_metric 1\n"; });
+    ::close(server_fd);
+  });
+
+  writer(client_fd);
+
+  std::string response;
+  char buf[1024];
+  for (;;) {
+    const ssize_t n = ::recv(client_fd, buf, sizeof(buf), 0);
+    if (n <= 0) break;
+    response.append(buf, static_cast<size_t>(n));
+  }
+  ::close(client_fd);
+  server_thread.join();
+  return response;
+}
+
+int TestHealthHttpServerFragmentation() {
+  // Complete requests.
+  const std::string ok = ExchangeOverSocketPair([](int fd) {
+    const std::string req = "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    (void)::send(fd, req.data(), req.size(), 0);
+  });
+  CHECK(ok.find("HTTP/1.1 200 OK") == 0);
+
+  const std::string extra = ExchangeOverSocketPair([](int fd) {
+    const std::string req = "GET /healthz-extra HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    (void)::send(fd, req.data(), req.size(), 0);
+  });
+  CHECK(extra.find("HTTP/1.1 404 Not Found") == 0);
+
+  const std::string metrics = ExchangeOverSocketPair([](int fd) {
+    const std::string req = "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    (void)::send(fd, req.data(), req.size(), 0);
+  });
+  CHECK(metrics.find("HTTP/1.1 200 OK") == 0);
+  CHECK(metrics.find("mdd_test_metric 1") != std::string::npos);
+
+  // Fragmented request split across delayed TCP writes must reassemble to 200 OK.
+  const std::string reassembled = ExchangeOverSocketPair([](int fd) {
+    const std::string p1 = "GET /hea";
+    const std::string p2 = "lthz?probe=1 HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    (void)::send(fd, p1.data(), p1.size(), 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    (void)::send(fd, p2.data(), p2.size(), 0);
+  });
+  CHECK(reassembled.find("HTTP/1.1 200 OK") == 0);
+
+  // First fragment only followed by EOF -> 400 Bad Request.
+  const std::string frag_eof = ExchangeOverSocketPair([](int fd) {
+    const std::string req = "GET /hea";
+    (void)::send(fd, req.data(), req.size(), 0);
+    ::shutdown(fd, SHUT_WR);
+  });
+  CHECK(frag_eof.find("HTTP/1.1 400 Bad Request") == 0);
+
+  // Incomplete line missing terminator -> 400 Bad Request (must not return 200 OK).
+  const std::string incomplete = ExchangeOverSocketPair([](int fd) {
+    const std::string req = "GET /healthz HTTP/1.1";
+    (void)::send(fd, req.data(), req.size(), 0);
+    ::shutdown(fd, SHUT_WR);
+  });
+  CHECK(incomplete.find("HTTP/1.1 400 Bad Request") == 0);
+
+  // Request exceeding kMaxRequestBytes without terminator -> 431.
+  const std::string oversized = ExchangeOverSocketPair([](int fd) {
+    const std::string req(mdd::server::HealthHttpServer::kMaxRequestBytes + 16, 'A');
+    (void)::send(fd, req.data(), req.size(), 0);
+  });
+  CHECK(oversized.find("HTTP/1.1 431 Request Header Fields Too Large") == 0);
+  return 0;
+}
+
 }  // namespace
 
 int main() {
   if (TestValidation() != 0) return 1;
   if (TestRuntimeDefaults() != 0) return 1;
   if (TestJsonLoading() != 0) return 1;
+  if (TestSyntheticExpansionAndBounds() != 0) return 1;
+  if (TestHealthHttpServerFragmentation() != 0) return 1;
 
   std::cout << "test_config_loader passed\n";
   return 0;

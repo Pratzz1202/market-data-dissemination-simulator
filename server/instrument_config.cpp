@@ -1,5 +1,10 @@
 #include "server/instrument_config.h"
 
+#include <algorithm>
+#include <cstdio>
+#include <limits>
+#include <utility>
+
 namespace mdd::server {
 
 RuntimeConfig BuildRuntimeConfig(const mdd::InstrumentsConfig& config) {
@@ -26,6 +31,54 @@ RuntimeConfig BuildRuntimeConfig(const mdd::InstrumentsConfig& config) {
   }
 
   return runtime;
+}
+
+bool ExpandSyntheticInstruments(uint32_t synthetic_instruments, RuntimeConfig* config,
+                                std::string* error) {
+  if (synthetic_instruments == 0) {
+    return true;
+  }
+  if (config == nullptr || config->instruments.empty()) {
+    if (error != nullptr) {
+      *error = "cannot expand synthetic instruments from an empty config";
+    }
+    return false;
+  }
+  const InstrumentRuntimeConfig prototype = config->instruments.front();
+  const uint32_t levels = std::max<uint32_t>(prototype.levels_per_side, 4);
+  constexpr int64_t kMaxPrice = std::numeric_limits<int64_t>::max();
+  if (prototype.tick_size <= 0 || prototype.base_price <= 0 ||
+      prototype.tick_size > (kMaxPrice - prototype.base_price) / static_cast<int64_t>(levels)) {
+    if (error != nullptr) {
+      *error = "invalid prototype instrument price ladder for synthetic expansion";
+    }
+    return false;
+  }
+
+  const int64_t max_base_price = kMaxPrice - static_cast<int64_t>(levels) * prototype.tick_size;
+  const int64_t max_offset = max_base_price - prototype.base_price;
+  constexpr int64_t kStride = 100;
+  const uint64_t max_index = static_cast<uint64_t>(max_offset / kStride);
+  if (static_cast<uint64_t>(synthetic_instruments - 1) > max_index) {
+    if (error != nullptr) {
+      *error = "synthetic instrument price ladder exceeds int64 range";
+    }
+    return false;
+  }
+
+  std::vector<InstrumentRuntimeConfig> expanded;
+  expanded.reserve(synthetic_instruments);
+  for (uint32_t i = 0; i < synthetic_instruments; ++i) {
+    InstrumentRuntimeConfig instrument = prototype;
+    char suffix[16];
+    std::snprintf(suffix, sizeof(suffix), "-%03u", i + 1);
+    instrument.instrument_id = prototype.instrument_id + suffix;
+    instrument.symbol = prototype.symbol + suffix;
+    instrument.base_price = prototype.base_price + static_cast<int64_t>(i) * kStride;
+    expanded.push_back(std::move(instrument));
+  }
+  config->instruments = std::move(expanded);
+  return true;
 }
 
 std::unordered_map<std::string, InstrumentRuntimeConfig> BuildInstrumentIndex(

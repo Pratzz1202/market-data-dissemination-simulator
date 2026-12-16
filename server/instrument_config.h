@@ -33,6 +33,12 @@ struct RuntimeConfig {
 
 RuntimeConfig BuildRuntimeConfig(const mdd::InstrumentsConfig& config);
 
+// Replicates the first configured instrument across [1..synthetic_instruments]
+// using a +100 base-price stride, validating that every generated ladder fits
+// within int64_t bounds before constructing Simulator.
+bool ExpandSyntheticInstruments(uint32_t synthetic_instruments, RuntimeConfig* config,
+                                std::string* error);
+
 std::unordered_map<std::string, InstrumentRuntimeConfig> BuildInstrumentIndex(
     const RuntimeConfig& config);
 
