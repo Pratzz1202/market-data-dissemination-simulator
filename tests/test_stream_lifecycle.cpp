@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <thread>
 
 #include "client/client_session.h"
@@ -128,6 +129,7 @@ int Exercise(bool stall) {
 
 class BadSnapshotPeer final : public mdd::MarketDataService::Service {
  public:
+  bool always_bad = false;
   std::atomic<int> connections{0};
   std::atomic<int> resyncs{0};
 
@@ -139,23 +141,34 @@ class BadSnapshotPeer final : public mdd::MarketDataService::Service {
     while (stream->Read(&req)) {
       if (req.has_subscribe()) {
         active_gen = req.subscribe().generation();
-        if (attempt == 1) {
-          // Establish seq 50, then inject a regressive snapshot (seq 10 < 50)
-          // to trigger invalid-snapshot resync retries on the same stream.
+        if (always_bad || attempt == 1) {
           if (!stream->Write(Image(active_gen, 50)) || !stream->Write(Image(active_gen, 10))) break;
         } else {
           if (!stream->Write(Image(active_gen, 1))) break;
         }
       } else if (req.has_resync_request()) {
         ++resyncs;
-        if (attempt == 1 && !stream->Write(Image(active_gen, 10))) break;
+        if ((always_bad || attempt == 1) && !stream->Write(Image(active_gen, 10))) break;
       }
     }
     return grpc::Status::OK;
   }
 };
 
+class ImmediateDisconnectPeer final : public mdd::MarketDataService::Service {
+ public:
+  std::atomic<int> connections{0};
+  grpc::Status Stream(grpc::ServerContext*,
+                      grpc::ServerReaderWriter<mdd::ServerMsg, mdd::ClientMsg>* stream) override {
+    ++connections;
+    mdd::ClientMsg req;
+    (void)stream->Read(&req);
+    return grpc::Status::OK;
+  }
+};
+
 int ExerciseInvalidSnapshotLimitAndFastStop() {
+  // 1. Recovery after single bad connection + UINT32_MAX no-overflow guard.
   BadSnapshotPeer peer;
   grpc::ServerBuilder builder;
   builder.RegisterService(&peer);
@@ -179,27 +192,165 @@ int ExerciseInvalidSnapshotLimitAndFastStop() {
   client.SetCallbacks(std::move(cb));
   client.Subscribe("X", 5);
   client.Start();
-  // After 2 retries + 3rd invalid snapshot, client reconnects and accepts seq 1.
   CHECK(Wait([&] { return peer.connections >= 2 && last_seq == 1; }));
   client.Stop();
-  server->Shutdown();
   CHECK(limit_errors == 1);
   CHECK(peer.resyncs == 2);
 
-  // Stop() must interrupt reconnect_delay_ms immediately instead of sleeping 5s.
-  mdd::client::ClientSessionOptions slow_opts;
-  slow_opts.target = "127.0.0.1:1";
-  slow_opts.verbose = false;
-  slow_opts.reconnect_delay_ms = 5000;
-  mdd::client::ClientSession unreachable(slow_opts);
-  unreachable.Start();
-  std::this_thread::sleep_for(100ms);
+  // 2. Callback-triggered Stop() inside on_error must not deadlock on thread::join.
+  peer.always_bad = true;
+  peer.connections = 0;
+  peer.resyncs = 0;
+  mdd::client::ClientSession callback_stop_client(options);
+  std::atomic<int> cb_errors{0};
+  mdd::client::ClientSessionCallbacks cb_stop;
+  cb_stop.on_error = [&](const std::string& code) {
+    if (code == "INVALID_SNAPSHOT_LIMIT") {
+      ++cb_errors;
+      callback_stop_client.Stop();
+    }
+  };
+  callback_stop_client.SetCallbacks(std::move(cb_stop));
+  callback_stop_client.Subscribe("X", 5);
+  callback_stop_client.Start();
+  CHECK(Wait([&] { return cb_errors == 1; }));
+  callback_stop_client.Stop();
+  CHECK(peer.connections == 1);
+
+  // 3. Persistently broken peer trips PERSISTENT_INVALID_SNAPSHOT and halts reconnects.
+  peer.connections = 0;
+  peer.resyncs = 0;
+  options.max_invalid_snapshot_reconnects = 2;
+  std::atomic<int> persistent_errors{0};
+  std::atomic<int> transient_limits{0};
+  mdd::client::ClientSession persistent_client(options);
+  mdd::client::ClientSessionCallbacks cb_persist;
+  cb_persist.on_error = [&](const std::string& code) {
+    if (code == "INVALID_SNAPSHOT_LIMIT") ++transient_limits;
+    if (code == "PERSISTENT_INVALID_SNAPSHOT") ++persistent_errors;
+  };
+  persistent_client.SetCallbacks(std::move(cb_persist));
+  persistent_client.Subscribe("X", 5);
+  persistent_client.Start();
+  CHECK(Wait([&] { return persistent_errors == 1; }));
+  std::this_thread::sleep_for(50ms);
+  persistent_client.Stop();
+  CHECK(transient_limits == 1);
+  CHECK(peer.connections == 2);
+  CHECK(peer.resyncs == 4);
+  server->Shutdown();
+
+  // 4. Deterministic proof that Stop() interrupts reconnect_delay_ms after disconnect.
+  ImmediateDisconnectPeer disconnect_peer;
+  grpc::ServerBuilder disconnect_builder;
+  disconnect_builder.RegisterService(&disconnect_peer);
+  auto disconnect_server = disconnect_builder.BuildAndStart();
+  CHECK(disconnect_server);
+
+  mdd::client::ClientSessionOptions backoff_opts;
+  backoff_opts.channel_override = disconnect_server->InProcessChannel(grpc::ChannelArguments{});
+  backoff_opts.verbose = false;
+  backoff_opts.reconnect_delay_ms = 5000;
+  std::atomic<int> disconnects{0};
+  mdd::client::ClientSession backoff_client(backoff_opts);
+  mdd::client::ClientSessionCallbacks backoff_cb;
+  backoff_cb.on_disconnected = [&] { ++disconnects; };
+  backoff_client.SetCallbacks(std::move(backoff_cb));
+  backoff_client.Start();
+  CHECK(Wait([&] { return disconnects >= 1; }));
+  // Waiting 50ms proves the loop stayed paused in the 5000ms reconnect backoff
+  // (a tight retry would already have bumped connections > 1).
+  std::this_thread::sleep_for(50ms);
+  CHECK(disconnect_peer.connections == 1);
   const auto stop_begin = std::chrono::steady_clock::now();
-  unreachable.Stop();
+  backoff_client.Stop();
   const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                            std::chrono::steady_clock::now() - stop_begin)
                            .count();
+  disconnect_server->Shutdown();
+  CHECK(disconnect_peer.connections == 1);
   CHECK(stop_ms < 1000);
+
+  // 5. Stop() interrupts artificial incremental_processing_delay_ms too.
+  class OneDeltaPeer final : public mdd::MarketDataService::Service {
+   public:
+    grpc::Status Stream(grpc::ServerContext*,
+                        grpc::ServerReaderWriter<mdd::ServerMsg, mdd::ClientMsg>* stream) override {
+      mdd::ClientMsg req;
+      while (stream->Read(&req)) {
+        if (!req.has_subscribe()) continue;
+        const auto gen = req.subscribe().generation();
+        if (!stream->Write(Image(gen, 1))) break;
+        mdd::ServerMsg inc;
+        inc.set_generation(gen);
+        auto* body = inc.mutable_incremental();
+        body->set_instrument_id("X");
+        body->set_prev_seq(1);
+        body->set_seq(2);
+        auto* u = body->add_updates();
+        u->set_side(mdd::SIDE_BID);
+        u->set_op(mdd::DELTA_OP_UPSERT);
+        u->set_price(100);
+        u->set_size(5);
+        if (!stream->Write(inc)) break;
+      }
+      return grpc::Status::OK;
+    }
+  } delta_peer;
+  grpc::ServerBuilder delta_builder;
+  delta_builder.RegisterService(&delta_peer);
+  auto delta_server = delta_builder.BuildAndStart();
+  CHECK(delta_server);
+
+  mdd::client::ClientSessionOptions delay_opts;
+  delay_opts.channel_override = delta_server->InProcessChannel(grpc::ChannelArguments{});
+  delay_opts.verbose = false;
+  delay_opts.auto_reconnect = false;
+  delay_opts.incremental_processing_delay_ms = 5000;
+  std::atomic<bool> got_snap{false};
+  mdd::client::ClientSession delay_client(delay_opts);
+  mdd::client::ClientSessionCallbacks delay_cb;
+  delay_cb.on_snapshot = [&](const mdd::Snapshot&) { got_snap = true; };
+  delay_client.SetCallbacks(std::move(delay_cb));
+  delay_client.Subscribe("X", 5);
+  delay_client.Start();
+  CHECK(Wait([&] { return got_snap.load(); }));
+  std::this_thread::sleep_for(30ms);
+  const auto delay_stop_begin = std::chrono::steady_clock::now();
+  delay_client.Stop();
+  const auto delay_stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - delay_stop_begin)
+                                 .count();
+  delta_server->Shutdown();
+  CHECK(delay_stop_ms < 1000);
+
+  // 6. UINT32_MAX retry budget saturates cleanly without unsigned wraparound.
+  BadSnapshotPeer max_peer;
+  max_peer.always_bad = true;
+  grpc::ServerBuilder max_builder;
+  max_builder.RegisterService(&max_peer);
+  auto max_server = max_builder.BuildAndStart();
+  CHECK(max_server);
+
+  mdd::client::ClientSessionOptions max_opts;
+  max_opts.channel_override = max_server->InProcessChannel(grpc::ChannelArguments{});
+  max_opts.verbose = false;
+  max_opts.max_invalid_snapshot_retries = std::numeric_limits<uint32_t>::max();
+  std::atomic<int> max_limit_errors{0};
+  mdd::client::ClientSession max_client(max_opts);
+  mdd::client::ClientSessionCallbacks max_cb;
+  max_cb.on_error = [&](const std::string& code) {
+    if (code == "INVALID_SNAPSHOT_LIMIT" || code == "PERSISTENT_INVALID_SNAPSHOT") {
+      ++max_limit_errors;
+    }
+  };
+  max_client.SetCallbacks(std::move(max_cb));
+  max_client.Subscribe("X", 5);
+  max_client.Start();
+  CHECK(Wait([&] { return max_peer.resyncs >= 5; }));
+  max_client.Stop();
+  max_server->Shutdown();
+  CHECK(max_limit_errors == 0);
   return 0;
 }
 }  // namespace

@@ -41,6 +41,15 @@ bool ApplyEngine::OnSnapshot(const mdd::Snapshot& snapshot) {
   return true;
 }
 
+std::optional<uint64_t> ApplyEngine::LastSeq(const std::string& instrument_id) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  const auto it = states_.find(instrument_id);
+  if (it == states_.end() || !it->second.subscribed || !it->second.has_seq) {
+    return std::nullopt;
+  }
+  return it->second.last_seq;
+}
+
 ApplyResult ApplyEngine::OnIncremental(const mdd::Incremental& incremental) {
   std::lock_guard<std::mutex> lock(mu_);
   ApplyResult result;

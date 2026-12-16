@@ -1,6 +1,7 @@
 #include "client/client_session.h"
 
 #include <chrono>
+#include <limits>
 #include <utility>
 
 #include "common/logging.h"
@@ -81,6 +82,7 @@ ClientSession::ClientSession(ClientSessionOptions options) : options_(std::move(
 ClientSession::~ClientSession() { Stop(); }
 
 void ClientSession::Start() {
+  std::lock_guard<std::mutex> lock(join_mu_);
   if (started_.exchange(true)) {
     return;
   }
@@ -89,7 +91,7 @@ void ClientSession::Start() {
 }
 
 void ClientSession::Stop() {
-  if (!started_.exchange(false)) {
+  if (!started_.load()) {
     return;
   }
   {
@@ -108,9 +110,14 @@ void ClientSession::Stop() {
     std::lock_guard<std::mutex> lock(queue_mu_);
     queue_cv_.notify_all();
   }
+  if (std::this_thread::get_id() == run_thread_id_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(join_mu_);
   if (run_thread_.joinable()) {
     run_thread_.join();
   }
+  started_.store(false);
 }
 
 void ClientSession::SetCallbacks(ClientSessionCallbacks callbacks) {
@@ -176,12 +183,12 @@ std::optional<InstrumentState> ClientSession::GetInstrumentState(
   return apply_engine_.GetState(instrument_id);
 }
 
-bool ClientSession::WaitForReconnectDelay() {
-  if (options_.reconnect_delay_ms == 0) {
+bool ClientSession::WaitInterruptible(uint32_t delay_ms) {
+  if (delay_ms == 0) {
     return !stop_.load();
   }
   std::unique_lock<std::mutex> lock(stop_mu_);
-  return !stop_cv_.wait_for(lock, std::chrono::milliseconds(options_.reconnect_delay_ms),
+  return !stop_cv_.wait_for(lock, std::chrono::milliseconds(delay_ms),
                             [&] { return stop_.load(); });
 }
 
@@ -242,6 +249,7 @@ bool ClientSession::WriteCurrentSubscriptions(
 }
 
 void ClientSession::Run() {
+  run_thread_id_.store(std::this_thread::get_id(), std::memory_order_release);
   while (!stop_.load()) {
     grpc::ClientContext context;
     {
@@ -257,7 +265,7 @@ void ClientSession::Run() {
         std::lock_guard<std::mutex> lock(stream_ctx_mu_);
         active_context_ = nullptr;
       }
-      if (!options_.auto_reconnect || !WaitForReconnectDelay()) {
+      if (!options_.auto_reconnect || !WaitInterruptible(options_.reconnect_delay_ms)) {
         break;
       }
       continue;
@@ -281,7 +289,7 @@ void ClientSession::Run() {
       if (stop_.load() || !options_.auto_reconnect) {
         break;
       }
-      WaitForReconnectDelay();
+      WaitInterruptible(options_.reconnect_delay_ms);
       continue;
     }
 
@@ -359,7 +367,7 @@ void ClientSession::Run() {
       break;
     }
 
-    WaitForReconnectDelay();
+    WaitInterruptible(options_.reconnect_delay_ms);
   }
 }
 
@@ -454,25 +462,51 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
       auto sub_it = desired_subscriptions_.find(id);
       if (applied) {
         if (sub_it != desired_subscriptions_.end()) {
+          if (sub_it->second.invalid_snapshot_retries > 0) {
+            sub_it->second.invalid_snapshot_failures = 0;
+          }
           sub_it->second.invalid_snapshot_retries = 0;
         }
         lock.unlock();
       } else {
-        const uint32_t retries =
-            sub_it != desired_subscriptions_.end() ? ++sub_it->second.invalid_snapshot_retries : 1;
-        const auto state = apply_engine_.GetState(id);
-        const uint64_t last_seq = state.has_value() && state->has_seq ? state->last_seq : 0;
-        lock.unlock();
+        uint32_t retries = 1;
+        uint32_t total_failures = 0;
+        if (sub_it != desired_subscriptions_.end()) {
+          if (sub_it->second.invalid_snapshot_retries < std::numeric_limits<uint32_t>::max()) {
+            ++sub_it->second.invalid_snapshot_retries;
+          }
+          retries = sub_it->second.invalid_snapshot_retries;
+          total_failures = sub_it->second.invalid_snapshot_failures;
+        }
+        const uint64_t last_seq = apply_engine_.LastSeq(id).value_or(0);
         if (retries <= options_.max_invalid_snapshot_retries) {
+          lock.unlock();
           RequestResync(id, "INVALID_SNAPSHOT", last_seq, msg.generation(), true);
         } else {
+          if (sub_it != desired_subscriptions_.end() &&
+              total_failures < std::numeric_limits<uint32_t>::max()) {
+            total_failures = ++sub_it->second.invalid_snapshot_failures;
+          }
+          const bool persistent = options_.max_invalid_snapshot_reconnects > 0 &&
+                                  total_failures >= options_.max_invalid_snapshot_reconnects;
+          lock.unlock();
           if (options_.verbose) {
             common::Logger::Instance().Log(
-                "invalid_snapshot_limit",
-                {{"instrument_id", id}, {"retries", common::ToString(retries)}});
+                persistent ? "persistent_invalid_snapshot" : "invalid_snapshot_limit",
+                {{"instrument_id", id},
+                 {"retries", common::ToString(retries)},
+                 {"reconnect_failures", common::ToString(total_failures)}});
+          }
+          if (persistent) {
+            {
+              std::lock_guard<std::mutex> stop_lock(stop_mu_);
+              stop_.store(true);
+            }
+            stop_cv_.notify_all();
           }
           if (callbacks_.on_error) {
-            callbacks_.on_error("INVALID_SNAPSHOT_LIMIT");
+            callbacks_.on_error(persistent ? "PERSISTENT_INVALID_SNAPSHOT"
+                                           : "INVALID_SNAPSHOT_LIMIT");
           }
           std::lock_guard<std::mutex> ctx_lock(stream_ctx_mu_);
           if (active_context_ != nullptr) {
@@ -498,12 +532,18 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
       break;
     }
     case mdd::ServerMsg::kIncremental: {
-      if (options_.incremental_processing_delay_ms > 0) {
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(options_.incremental_processing_delay_ms));
+      if (options_.incremental_processing_delay_ms > 0 &&
+          !WaitInterruptible(options_.incremental_processing_delay_ms)) {
+        return;
       }
       if (!current(msg.incremental().instrument_id())) return;
       const auto result = apply_engine_.OnIncremental(msg.incremental());
+      if (result.decision == ApplyDecision::kApplied) {
+        const auto sub_it = desired_subscriptions_.find(msg.incremental().instrument_id());
+        if (sub_it != desired_subscriptions_.end()) {
+          sub_it->second.invalid_snapshot_failures = 0;
+        }
+      }
       lock.unlock();
       if (result.decision == ApplyDecision::kApplied) {
         if (msg.incremental().server_timestamp_ns() > 0 && callbacks_.on_incremental_latency_ns) {
