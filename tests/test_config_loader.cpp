@@ -1,6 +1,8 @@
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 
 #include "common/config_loader.h"
@@ -43,6 +45,22 @@ int TestValidation() {
   auto negative_vol = ValidConfig();
   negative_vol.mutable_instruments(0)->set_volatility(-0.5);
   CHECK(!mdd::common::ValidateConfig(negative_vol, &error));
+
+  auto huge_vol = ValidConfig();
+  huge_vol.mutable_instruments(0)->set_volatility(1e12);
+  CHECK(!mdd::common::ValidateConfig(huge_vol, &error));
+
+  auto extreme_valid = ValidConfig();
+  extreme_valid.mutable_instruments(0)->set_publish_depth(1);
+  extreme_valid.mutable_instruments(0)->set_levels_per_side(4);
+  extreme_valid.mutable_instruments(0)->set_base_price(1);
+  extreme_valid.mutable_instruments(0)->set_tick_size(2305843009213693951LL);
+  extreme_valid.mutable_instruments(0)->set_volatility(0.01);
+  CHECK(mdd::common::ValidateConfig(extreme_valid, &error));
+
+  auto overflow_ladder = extreme_valid;
+  overflow_ladder.mutable_instruments(0)->set_tick_size(std::numeric_limits<int64_t>::max());
+  CHECK(!mdd::common::ValidateConfig(overflow_ladder, &error));
 
   auto reserved = ValidConfig();
   reserved.mutable_instruments(0)->set_instrument_id("__control__");

@@ -6,11 +6,13 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstring>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include "common/config_loader.h"
@@ -104,6 +106,20 @@ class HealthHttpServer {
   }
 
  private:
+  static bool SendAll(int fd, std::string_view data) {
+    size_t sent = 0;
+    while (sent < data.size()) {
+      const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, 0);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        return false;
+      }
+      if (n == 0) return false;
+      sent += static_cast<size_t>(n);
+    }
+    return true;
+  }
+
   static void WriteResponse(int fd, int status_code, const std::string& status_text,
                             const std::string& body,
                             const std::string& content_type = "text/plain") {
@@ -111,15 +127,33 @@ class HealthHttpServer {
                                  "\r\nContent-Type: " + content_type +
                                  "\r\nContent-Length: " + std::to_string(body.size()) +
                                  "\r\nConnection: close\r\n\r\n" + body;
-    (void)::send(fd, response.data(), response.size(), 0);
+    (void)SendAll(fd, response);
   }
 
   static void HandleRequest(int fd, const std::string& request) {
-    if (request.rfind("GET /healthz", 0) == 0 || request.rfind("GET /readyz", 0) == 0) {
+    const size_t line_end = request.find_first_of("\r\n");
+    const std::string_view line = line_end == std::string::npos
+                                      ? std::string_view(request)
+                                      : std::string_view(request).substr(0, line_end);
+    const size_t first_space = line.find(' ');
+    const size_t second_space = first_space == std::string_view::npos
+                                    ? std::string_view::npos
+                                    : line.find(' ', first_space + 1);
+    if (first_space == std::string_view::npos || second_space == std::string_view::npos) {
+      WriteResponse(fd, 400, "Bad Request", "bad request\n");
+      return;
+    }
+    const std::string_view method = line.substr(0, first_space);
+    std::string_view target = line.substr(first_space + 1, second_space - first_space - 1);
+    const size_t query = target.find('?');
+    if (query != std::string_view::npos) {
+      target = target.substr(0, query);
+    }
+    if (method == "GET" && (target == "/healthz" || target == "/readyz")) {
       WriteResponse(fd, 200, "OK", "ok\n");
       return;
     }
-    if (request.rfind("GET /metrics", 0) == 0) {
+    if (method == "GET" && target == "/metrics") {
       WriteResponse(fd, 200, "OK", mdd::common::GlobalMetrics().ToPrometheusText(),
                     "text/plain; version=0.0.4; charset=utf-8");
       return;
@@ -149,8 +183,13 @@ class HealthHttpServer {
       timeval timeout{};
       timeout.tv_sec = 1;
       timeout.tv_usec = 0;
-      (void)::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-      (void)::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+      if (::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
+          ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0) {
+        mdd::common::Logger::Instance().Log("health_socket_option_failed",
+                                            {{"errno", mdd::common::ToString(errno)}});
+        ::close(client_fd);
+        continue;
+      }
 
       char buffer[2048];
       ssize_t received = -1;
@@ -325,7 +364,7 @@ int main(int argc, char** argv) {
     std::string health_error;
     if (!health_server.Start(options.health_port, &health_error)) {
       std::cerr << "health endpoint error: " << health_error << "\n";
-      server->Shutdown();
+      server->Shutdown(std::chrono::system_clock::now() + std::chrono::seconds(2));
       return 1;
     }
   }

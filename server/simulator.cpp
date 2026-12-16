@@ -41,8 +41,10 @@ Simulator::Simulator(RuntimeConfig config, uint64_t seed) : config_(std::move(co
     InstrumentState& state = it->second;
     const auto levels = std::max<uint32_t>(cfg.levels_per_side, 4);
     if (cfg.tick_size <= 0 || cfg.base_price <= 0 || !std::isfinite(cfg.volatility) ||
-        cfg.volatility < 0 || cfg.volatility > static_cast<double>(INT32_MAX) / 10 ||
-        cfg.tick_size > (std::numeric_limits<int64_t>::max() - cfg.base_price) / levels) {
+        cfg.volatility < 0 ||
+        cfg.volatility > static_cast<double>(std::numeric_limits<int32_t>::max()) / 10.0 ||
+        cfg.tick_size >
+            (std::numeric_limits<int64_t>::max() - cfg.base_price) / static_cast<int64_t>(levels)) {
       throw std::invalid_argument("invalid simulator price range for " + cfg.instrument_id);
     }
     state.config = cfg;
@@ -127,9 +129,10 @@ BookUpdate Simulator::GenerateBookUpdate(InstrumentState* state) {
   const Side side = is_bid ? Side::kBid : Side::kAsk;
 
   // Keep the reference price inside the representable range of the whole ladder.
+  constexpr int64_t kMaxPrice = std::numeric_limits<int64_t>::max();
   const int64_t tick = state->config.tick_size;
   const uint32_t max_level = std::max<uint32_t>(state->config.levels_per_side, 4);
-  const int64_t ceiling = std::numeric_limits<int64_t>::max() - tick * max_level;
+  const int64_t ceiling = kMaxPrice - static_cast<int64_t>(max_level) * tick;
   const double scaled_vol = std::max(0.0, state->config.volatility * 10.0);
   const int64_t base_step = static_cast<int64_t>(std::floor(scaled_vol));
   const double frac = scaled_vol - static_cast<double>(base_step);
@@ -145,7 +148,13 @@ BookUpdate Simulator::GenerateBookUpdate(InstrumentState* state) {
   const auto best_bid = state->book.BestBid();
   const auto best_ask = state->book.BestAsk();
   const bool bid_blocked = !config_.allow_crossed_books && best_ask && *best_ask <= 0;
-  const Side effective_side = (is_bid && bid_blocked) ? Side::kAsk : side;
+  const bool ask_blocked = !config_.allow_crossed_books && best_bid && *best_bid > kMaxPrice - tick;
+  Side effective_side = side;
+  if (is_bid && bid_blocked && !ask_blocked) {
+    effective_side = Side::kAsk;
+  } else if (!is_bid && ask_blocked && !bid_blocked) {
+    effective_side = Side::kBid;
+  }
   const bool effective_is_bid = (effective_side == Side::kBid);
 
   const bool can_remove = (effective_side == Side::kBid && state->book.BidLevels() > 2) ||
@@ -162,22 +171,30 @@ BookUpdate Simulator::GenerateBookUpdate(InstrumentState* state) {
   const uint32_t level = level_dist(state->rng);
   int64_t price = 0;
   if (effective_is_bid) {
-    int64_t top_bid = state->mid_price - tick;
+    int64_t top_bid = state->mid_price > tick ? state->mid_price - tick : 0;
     if (!config_.allow_crossed_books && best_ask) {
-      top_bid = std::min(top_bid, *best_ask - tick);
+      const int64_t cap = *best_ask > tick ? *best_ask - tick : 0;
+      top_bid = std::min(top_bid, cap);
     }
-    const int64_t raw = top_bid - static_cast<int64_t>(level - 1) * tick;
+    const int64_t offset = static_cast<int64_t>(level - 1) * tick;
+    const int64_t raw = top_bid >= offset ? top_bid - offset : 0;
     if (!config_.allow_crossed_books && best_ask && *best_ask <= tick) {
-      price = std::max<int64_t>(0, raw);
+      price = raw;
     } else {
       price = ClampPositive(raw, tick);
     }
   } else {
-    int64_t top_ask = state->mid_price + tick;
+    int64_t top_ask =
+        (state->mid_price <= kMaxPrice - tick) ? (state->mid_price + tick) : kMaxPrice;
     if (!config_.allow_crossed_books && best_bid) {
-      top_ask = std::max(top_ask, *best_bid + tick);
+      const int64_t floor_ask = (*best_bid <= kMaxPrice - tick) ? (*best_bid + tick) : kMaxPrice;
+      top_ask = std::max(top_ask, floor_ask);
     }
-    price = top_ask + static_cast<int64_t>(level - 1) * tick;
+    const int64_t headroom = kMaxPrice - top_ask;
+    const uint32_t max_offset_levels =
+        static_cast<uint32_t>(std::min<int64_t>(max_level - 1, headroom / tick));
+    std::uniform_int_distribution<uint32_t> ask_offset_dist(0, max_offset_levels);
+    price = top_ask + static_cast<int64_t>(ask_offset_dist(state->rng)) * tick;
   }
   return BookUpdate{effective_side, UpdateType::kUpsert, price, size_dist(state->rng)};
 }

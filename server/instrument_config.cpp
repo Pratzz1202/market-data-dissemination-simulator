@@ -21,7 +21,7 @@ RuntimeConfig BuildRuntimeConfig(const mdd::InstrumentsConfig& config) {
                                                             : instrument.levels_per_side();
     cfg.updates_per_sec = instrument.updates_per_sec() == 0 ? runtime.default_updates_per_sec
                                                             : instrument.updates_per_sec();
-    cfg.volatility = instrument.volatility() == 0.0 ? 0.05 : instrument.volatility();
+    cfg.volatility = instrument.has_volatility() ? instrument.volatility() : 0.05;
     runtime.instruments.push_back(cfg);
   }
 
