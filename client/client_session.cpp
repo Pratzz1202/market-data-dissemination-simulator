@@ -1,7 +1,7 @@
 #include "client/client_session.h"
 
 #include <chrono>
-#include <limits>
+#include <optional>
 #include <utility>
 
 #include "common/logging.h"
@@ -228,6 +228,8 @@ bool ClientSession::WriteCurrentSubscriptions(
     std::lock_guard<std::mutex> lock(desired_mu_);
     for (auto& [_, sub] : desired_subscriptions_) {
       sub.invalid_snapshot_retries = 0;
+      sub.unresolved_invalid_snapshot = false;
+      sub.invalid_snapshot_failure_counted = false;
     }
     copy = desired_subscriptions_;
     stream_connected_.store(true);
@@ -363,6 +365,10 @@ void ClientSession::Run() {
       callbacks_.on_disconnected();
     }
 
+    if (!stop_.load()) {
+      RecordDisconnectInvalidSnapshotFailures();
+    }
+
     if (stop_.load() || !options_.auto_reconnect) {
       break;
     }
@@ -426,6 +432,51 @@ void ClientSession::RequestResync(const std::string& instrument_id, const std::s
   }
 }
 
+void ClientSession::RecordDisconnectInvalidSnapshotFailures() {
+  struct PersistentHit {
+    std::string instrument_id;
+    uint64_t retries = 0;
+    uint64_t failures = 0;
+  };
+  std::optional<PersistentHit> hit;
+  {
+    std::lock_guard<std::mutex> lock(desired_mu_);
+    for (auto& [instrument_id, sub] : desired_subscriptions_) {
+      if (!sub.unresolved_invalid_snapshot) {
+        continue;
+      }
+      sub.unresolved_invalid_snapshot = false;
+      if (!sub.invalid_snapshot_failure_counted) {
+        ++sub.invalid_snapshot_failures;
+        sub.invalid_snapshot_failure_counted = true;
+      }
+      if (!hit && options_.max_invalid_snapshot_reconnects > 0 &&
+          sub.invalid_snapshot_failures >=
+              static_cast<uint64_t>(options_.max_invalid_snapshot_reconnects)) {
+        hit = PersistentHit{instrument_id, sub.invalid_snapshot_retries,
+                            sub.invalid_snapshot_failures};
+      }
+    }
+  }
+  if (!hit) {
+    return;
+  }
+  if (options_.verbose) {
+    common::Logger::Instance().Log("persistent_invalid_snapshot",
+                                   {{"instrument_id", hit->instrument_id},
+                                    {"retries", common::ToString(hit->retries)},
+                                    {"reconnect_failures", common::ToString(hit->failures)}});
+  }
+  {
+    std::lock_guard<std::mutex> stop_lock(stop_mu_);
+    stop_.store(true);
+  }
+  stop_cv_.notify_all();
+  if (callbacks_.on_error) {
+    callbacks_.on_error("PERSISTENT_INVALID_SNAPSHOT");
+  }
+}
+
 void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
   // Check after any artificial delay, under the same lock as subscribe and
   // unsubscribe. Never hold this lock while calling user code.
@@ -462,33 +513,41 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
       auto sub_it = desired_subscriptions_.find(id);
       if (applied) {
         if (sub_it != desired_subscriptions_.end()) {
-          if (sub_it->second.invalid_snapshot_retries > 0) {
+          if (sub_it->second.invalid_snapshot_retries > 0 ||
+              sub_it->second.unresolved_invalid_snapshot) {
             sub_it->second.invalid_snapshot_failures = 0;
           }
           sub_it->second.invalid_snapshot_retries = 0;
+          sub_it->second.unresolved_invalid_snapshot = false;
+          sub_it->second.invalid_snapshot_failure_counted = false;
         }
         lock.unlock();
       } else {
-        uint32_t retries = 1;
-        uint32_t total_failures = 0;
+        uint64_t retries = 1;
+        uint64_t total_failures = 0;
+        bool already_counted = false;
         if (sub_it != desired_subscriptions_.end()) {
-          if (sub_it->second.invalid_snapshot_retries < std::numeric_limits<uint32_t>::max()) {
-            ++sub_it->second.invalid_snapshot_retries;
-          }
+          ++sub_it->second.invalid_snapshot_retries;
+          sub_it->second.unresolved_invalid_snapshot = true;
           retries = sub_it->second.invalid_snapshot_retries;
           total_failures = sub_it->second.invalid_snapshot_failures;
+          already_counted = sub_it->second.invalid_snapshot_failure_counted;
         }
         const uint64_t last_seq = apply_engine_.LastSeq(id).value_or(0);
-        if (retries <= options_.max_invalid_snapshot_retries) {
+        if (retries <= static_cast<uint64_t>(options_.max_invalid_snapshot_retries)) {
           lock.unlock();
           RequestResync(id, "INVALID_SNAPSHOT", last_seq, msg.generation(), true);
         } else {
-          if (sub_it != desired_subscriptions_.end() &&
-              total_failures < std::numeric_limits<uint32_t>::max()) {
-            total_failures = ++sub_it->second.invalid_snapshot_failures;
+          if (sub_it != desired_subscriptions_.end()) {
+            sub_it->second.unresolved_invalid_snapshot = false;
+            if (!already_counted) {
+              total_failures = ++sub_it->second.invalid_snapshot_failures;
+              sub_it->second.invalid_snapshot_failure_counted = true;
+            }
           }
-          const bool persistent = options_.max_invalid_snapshot_reconnects > 0 &&
-                                  total_failures >= options_.max_invalid_snapshot_reconnects;
+          const bool persistent =
+              options_.max_invalid_snapshot_reconnects > 0 &&
+              total_failures >= static_cast<uint64_t>(options_.max_invalid_snapshot_reconnects);
           lock.unlock();
           if (options_.verbose) {
             common::Logger::Instance().Log(
@@ -542,6 +601,8 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
         const auto sub_it = desired_subscriptions_.find(msg.incremental().instrument_id());
         if (sub_it != desired_subscriptions_.end()) {
           sub_it->second.invalid_snapshot_failures = 0;
+          sub_it->second.unresolved_invalid_snapshot = false;
+          sub_it->second.invalid_snapshot_failure_counted = false;
         }
       }
       lock.unlock();

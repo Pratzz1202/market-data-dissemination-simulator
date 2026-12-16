@@ -18,6 +18,8 @@
 
 namespace mdd::client {
 
+struct ClientSessionTestPeer;
+
 struct ClientSessionOptions {
   std::string target = "localhost:50051";
   bool auto_reconnect = true;
@@ -65,13 +67,19 @@ class ClientSession {
   std::optional<InstrumentState> GetInstrumentState(const std::string& instrument_id) const;
 
  private:
+  friend struct ClientSessionTestPeer;
+
   struct DesiredSubscription {
     uint32_t depth = 0;
     uint64_t subscription_id = 0;
     uint64_t generation = 0;
-    uint32_t invalid_snapshot_retries = 0;
-    uint32_t invalid_snapshot_failures = 0;
+    uint64_t invalid_snapshot_retries = 0;
+    uint64_t invalid_snapshot_failures = 0;
+    bool unresolved_invalid_snapshot = false;
+    bool invalid_snapshot_failure_counted = false;
   };
+
+  void RecordDisconnectInvalidSnapshotFailures();
 
   void Run();
   bool WaitInterruptible(uint32_t delay_ms);

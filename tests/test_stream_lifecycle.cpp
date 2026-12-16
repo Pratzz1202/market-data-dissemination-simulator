@@ -9,6 +9,21 @@
 #include "client/client_session.h"
 #include "tests/test_util.h"
 
+namespace mdd::client {
+
+struct ClientSessionTestPeer {
+  static void SetInvalidSnapshotRetries(ClientSession& session, const std::string& instrument_id,
+                                        uint64_t retries) {
+    std::lock_guard<std::mutex> lock(session.desired_mu_);
+    auto it = session.desired_subscriptions_.find(instrument_id);
+    if (it != session.desired_subscriptions_.end()) {
+      it->second.invalid_snapshot_retries = retries;
+    }
+  }
+};
+
+}  // namespace mdd::client
+
 namespace {
 using namespace std::chrono_literals;
 
@@ -351,6 +366,97 @@ int ExerciseInvalidSnapshotLimitAndFastStop() {
   max_client.Stop();
   max_server->Shutdown();
   CHECK(max_limit_errors == 0);
+
+  // 7. Disconnecting before recovery finishes counts each unresolved connection once
+  // toward max_invalid_snapshot_reconnects instead of bypassing the limit.
+  class DisconnectBeforeRecoveryPeer final : public mdd::MarketDataService::Service {
+   public:
+    std::atomic<int> connections{0};
+    std::atomic<int> resyncs{0};
+
+    grpc::Status Stream(grpc::ServerContext*,
+                        grpc::ServerReaderWriter<mdd::ServerMsg, mdd::ClientMsg>* stream) override {
+      ++connections;
+      uint64_t active_gen = 0;
+      mdd::ClientMsg req;
+      while (stream->Read(&req)) {
+        if (req.has_subscribe()) {
+          active_gen = req.subscribe().generation();
+          if (!stream->Write(Image(active_gen, 50)) || !stream->Write(Image(active_gen, 10))) {
+            break;
+          }
+        } else if (req.has_resync_request()) {
+          ++resyncs;
+          break;
+        }
+      }
+      return grpc::Status::OK;
+    }
+  } disconnect_resync_peer;
+  grpc::ServerBuilder disconnect_resync_builder;
+  disconnect_resync_builder.RegisterService(&disconnect_resync_peer);
+  auto disconnect_resync_server = disconnect_resync_builder.BuildAndStart();
+  CHECK(disconnect_resync_server);
+
+  mdd::client::ClientSessionOptions disconnect_resync_opts;
+  disconnect_resync_opts.channel_override =
+      disconnect_resync_server->InProcessChannel(grpc::ChannelArguments{});
+  disconnect_resync_opts.verbose = false;
+  disconnect_resync_opts.reconnect_delay_ms = 10;
+  disconnect_resync_opts.max_invalid_snapshot_retries = 2;
+  disconnect_resync_opts.max_invalid_snapshot_reconnects = 2;
+  std::atomic<int> dr_persistent_errors{0};
+  std::atomic<int> dr_transient_limits{0};
+  mdd::client::ClientSession dr_client(disconnect_resync_opts);
+  mdd::client::ClientSessionCallbacks dr_cb;
+  dr_cb.on_error = [&](const std::string& code) {
+    if (code == "INVALID_SNAPSHOT_LIMIT") ++dr_transient_limits;
+    if (code == "PERSISTENT_INVALID_SNAPSHOT") ++dr_persistent_errors;
+  };
+  dr_client.SetCallbacks(std::move(dr_cb));
+  dr_client.Subscribe("X", 5);
+  dr_client.Start();
+  CHECK(Wait([&] { return dr_persistent_errors == 1; }));
+  std::this_thread::sleep_for(50ms);
+  dr_client.Stop();
+  disconnect_resync_server->Shutdown();
+  CHECK(dr_transient_limits == 0);
+  CHECK(disconnect_resync_peer.connections == 2);
+  CHECK(disconnect_resync_peer.resyncs == 2);
+
+  // 8. Crossing UINT32_MAX - 1 -> UINT32_MAX -> UINT32_MAX + 1 enforces the configured budget.
+  BadSnapshotPeer boundary_peer;
+  boundary_peer.always_bad = true;
+  grpc::ServerBuilder boundary_builder;
+  boundary_builder.RegisterService(&boundary_peer);
+  auto boundary_server = boundary_builder.BuildAndStart();
+  CHECK(boundary_server);
+
+  mdd::client::ClientSessionOptions boundary_opts;
+  boundary_opts.channel_override = boundary_server->InProcessChannel(grpc::ChannelArguments{});
+  boundary_opts.verbose = false;
+  boundary_opts.auto_reconnect = false;
+  boundary_opts.max_invalid_snapshot_retries = std::numeric_limits<uint32_t>::max();
+  boundary_opts.max_invalid_snapshot_reconnects = 2;
+  std::atomic<int> boundary_limit_errors{0};
+  mdd::client::ClientSession boundary_client(boundary_opts);
+  mdd::client::ClientSessionCallbacks boundary_cb;
+  boundary_cb.on_snapshot = [&](const mdd::Snapshot& s) {
+    if (s.snapshot_seq() == 50) {
+      mdd::client::ClientSessionTestPeer::SetInvalidSnapshotRetries(
+          boundary_client, "X", static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) - 1ULL);
+    }
+  };
+  boundary_cb.on_error = [&](const std::string& code) {
+    if (code == "INVALID_SNAPSHOT_LIMIT") ++boundary_limit_errors;
+  };
+  boundary_client.SetCallbacks(std::move(boundary_cb));
+  boundary_client.Subscribe("X", 5);
+  boundary_client.Start();
+  CHECK(Wait([&] { return boundary_limit_errors == 1; }));
+  boundary_client.Stop();
+  boundary_server->Shutdown();
+  CHECK(boundary_peer.resyncs == 1);
   return 0;
 }
 }  // namespace
