@@ -140,7 +140,7 @@ message InstrumentDefinition {
   int64 base_price = 5;
   uint32 levels_per_side = 6;
   uint32 updates_per_sec = 7;
-  double volatility = 8;
+  optional double volatility = 8;
 }
 
 message InstrumentsConfig {

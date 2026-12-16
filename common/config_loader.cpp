@@ -1,7 +1,10 @@
 #include "common/config_loader.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <unordered_set>
 
@@ -59,9 +62,22 @@ bool ValidateConfig(const mdd::InstrumentsConfig& config, std::string* error) {
       }
       return false;
     }
-    if (instrument.volatility() < 0.0 || !std::isfinite(instrument.volatility())) {
+    if (instrument.volatility() < 0.0 || !std::isfinite(instrument.volatility()) ||
+        instrument.volatility() > static_cast<double>(std::numeric_limits<int32_t>::max()) / 10.0) {
       if (error != nullptr) {
-        *error = "volatility must be finite and >= 0 for " + instrument.instrument_id();
+        *error = "volatility must be finite and within supported bounds for " +
+                 instrument.instrument_id();
+      }
+      return false;
+    }
+    const uint32_t levels =
+        std::max<uint32_t>(instrument.levels_per_side() == 0 ? instrument.publish_depth() * 2
+                                                             : instrument.levels_per_side(),
+                           4);
+    if (instrument.tick_size() > (std::numeric_limits<int64_t>::max() - instrument.base_price()) /
+                                     static_cast<int64_t>(levels)) {
+      if (error != nullptr) {
+        *error = "price ladder exceeds int64 range for " + instrument.instrument_id();
       }
       return false;
     }

@@ -71,19 +71,13 @@ struct InProcessHarness {
 
     // Multi-instrument scenarios replicate the first configured instrument
     // instead of requiring hundreds of copy-pasted JSON blocks.
-    if (options.synthetic_instruments > 0) {
-      const mdd::server::InstrumentRuntimeConfig prototype = runtime_config.instruments.front();
-      runtime_config.instruments.clear();
-      runtime_config.instruments.reserve(options.synthetic_instruments);
-      for (uint32_t i = 0; i < options.synthetic_instruments; ++i) {
-        mdd::server::InstrumentRuntimeConfig instrument = prototype;
-        char suffix[16];
-        std::snprintf(suffix, sizeof(suffix), "-%03u", i + 1);
-        instrument.instrument_id = prototype.instrument_id + suffix;
-        instrument.symbol = prototype.symbol + suffix;
-        instrument.base_price = prototype.base_price + static_cast<int64_t>(i) * 100;
-        runtime_config.instruments.push_back(std::move(instrument));
+    std::string synthetic_error;
+    if (!mdd::server::ExpandSyntheticInstruments(options.synthetic_instruments, &runtime_config,
+                                                 &synthetic_error)) {
+      if (error != nullptr) {
+        *error = "synthetic config error: " + synthetic_error;
       }
+      return false;
     }
 
     if (instruments != nullptr && instruments->empty()) {
