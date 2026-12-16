@@ -51,7 +51,10 @@ The driver rotates policy order across repetitions and pairs seeds within
 a repetition. Add `--transport loopback` on Linux to collect interface bytes.
 Set `--multipliers 1 3 5 8` for matched-load controls. Check `offered_rate_ok`
 and report outliers before comparing runs. The 1% rate check uses the requested
-duration. The measured interval may include wakeup jitter and partial bursts.
+duration. Source generation, applied events and book age use a common half-open
+timestamp interval. Queueing or scheduling delays can still change the event
+count. CPU and traffic rates use actual elapsed wall time, including timer
+wakeup delays.
 
 | Cost case | Extra delay on slow reader's incrementals | Extra delay on its snapshots |
 |---|---:|---:|
@@ -117,8 +120,8 @@ machine. It cannot establish physical-NIC or multicast behavior.
 
 ## Diagnose a quiet instrument
 
-The local monitor samples every 50 ms. With a remote --host, pass
---server_metrics_endpoint http://host:8081/metrics and --stall_timeout_ms
+The local monitor samples every 50 ms. With a remote `--host`, pass
+`--server_metrics_endpoint http://host:8081/metrics` and `--stall_timeout_ms`
 above 250. The client shares one scrape per sampling round across all
 subscriptions, then waits 50 ms. Missing or stale client identities and
 failed scrapes give UNKNOWN. Scraping introduces monitoring overhead. Each observation concerns one

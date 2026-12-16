@@ -45,9 +45,9 @@ def run_group(args, writer, group, config, depth, multiplier, queue, window):
             if not generated or int(row["clock_anomalies"]):
                 raise ValueError(f"invalid timing or empty run: {row}")
             row["all_applied_fraction"] = int(row["complete"]) / generated
-            # Preserve the nominal count check, even for smoke tests. The measured
-            # wall interval can extend into the next high-rate part of a burst.
-            row["observed_rate_hz"] = generated * 1000 / float(row["wall_ms"])
+            if generated != int(row["source_scheduling_delay_ns_samples"]):
+                raise ValueError("source and scheduling sample counts disagree")
+            row["observed_rate_hz"] = generated / args.duration
             row["offered_rate_ok"] = int(abs(generated - 1000 * args.duration) <= 10 * args.duration)
             if writer is None:
                 writer = csv.DictWriter(sys.stdout, fieldnames=row, lineterminator="\n")

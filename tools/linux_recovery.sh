@@ -34,5 +34,24 @@ for profile in loopback netem; do
      --depths 250 --multipliers 5 --repeats 3 --duration 30 --checksums \
      > "$out/$profile.csv"
   "${inside[@]}" tc -s qdisc show dev lo > "$out/$profile-after.txt"
-  test "$(wc -l < "$out/$profile.csv")" -eq 7
 done
+
+# Keep both profiles on disk even when a run misses its target.
+python3 - "$out" <<'CHECK'
+import csv
+from pathlib import Path
+import sys
+
+for profile in ("loopback", "netem"):
+    with (Path(sys.argv[1]) / f"{profile}.csv").open(newline="") as data:
+        rows = list(csv.DictReader(data))
+    expected = [(str(seed), mode) for seed in (123, 124, 125) for mode in ("reset", "conflate")]
+    if sorted((r["seed"], r["case"]) for r in rows) != sorted(expected):
+        sys.exit(f"{profile}: missing or duplicate trial")
+    for r in rows:
+        if (r["generated"] != r["source_scheduling_delay_ns_samples"]
+                or r["offered_rate_ok"] != "1" or r["errors"] != "0"
+                or r["clock_anomalies"] != "0" or r["peak_connected"] != "4"):
+            sys.exit(f"{profile}: check seed {r['seed']} policy {r['case']}")
+CHECK
+grep -Eq 'dropped [1-9][0-9]*,' "$out/netem-after.txt"

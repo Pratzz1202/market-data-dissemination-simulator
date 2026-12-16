@@ -68,6 +68,25 @@ struct CliOptions {
   bool help = false;
 };
 
+// Use the same half-open interval for source and application timestamps.
+// A late wakeup of the measuring thread must not include part of the next
+// burst. Arm once, before the first measured callback.
+class ObservationWindow {
+ public:
+  void Start(uint64_t begin, uint64_t duration) {
+    duration_ = duration;
+    begin_.store(begin, std::memory_order_release);
+  }
+  bool Contains(uint64_t stamp) const {
+    const auto begin = begin_.load(std::memory_order_acquire);
+    return begin && stamp >= begin && stamp - begin < duration_;
+  }
+
+ private:
+  std::atomic<uint64_t> begin_{0};
+  uint64_t duration_ = 0;
+};
+
 struct InProcessHarness {
   bool Start(const CliOptions& options, std::vector<std::string>* instruments, std::string* error) {
     mdd::InstrumentsConfig config_proto;
@@ -110,7 +129,9 @@ struct InProcessHarness {
         return false;
       }
       service_options.on_generated = [this](const mdd::Incremental& inc) {
-        if (!collecting_source.load(std::memory_order_relaxed)) return;
+        if (!window.Contains(inc.server_timestamp_ns())) return;
+        if (!final_seq) initial_seq = inc.prev_seq();
+        final_seq = inc.seq();
         if (inc.server_timestamp_ns() < inc.intended_timestamp_ns())
           ++source_anomalies;
         else
@@ -172,7 +193,8 @@ struct InProcessHarness {
 
   // Only active for the single-instrument fanout experiment. One producer,
   // observed after joining simulation threads, counts even discarded updates.
-  std::atomic<bool> collecting_source{false};
+  ObservationWindow window;
+  uint64_t initial_seq = 0, final_seq = 0;
   mdd::common::Histogram source_delay;
   uint64_t source_anomalies = 0;
   std::unique_ptr<mdd::server::MarketDataServiceImpl> service;
@@ -759,12 +781,7 @@ int main(int argc, char** argv) {
     std::cerr << "error: --measure_fanout requires one local instrument\n";
     return 1;
   }
-  const auto source_seq = [&] {
-    return options.measure_fanout ? inprocess.service->CurrentSeq(options.instruments.front()) : 0;
-  };
-
   std::atomic<bool> collecting{false};
-  std::atomic<uint64_t> incrementals{0};
   std::atomic<uint64_t> resyncs{0};
   std::atomic<uint64_t> errors{0};
   std::atomic<uint64_t> connected{0};
@@ -798,11 +815,6 @@ int main(int argc, char** argv) {
 
     SessionStats* stats = &session_stats[i];
     mdd::client::ClientSessionCallbacks callbacks;
-    callbacks.on_incremental = [&] {
-      if (collecting.load(std::memory_order_relaxed)) {
-        incrementals.fetch_add(1, std::memory_order_relaxed);
-      }
-    };
     callbacks.on_resync_requested = [&](const std::string&) {
       if (collecting.load(std::memory_order_relaxed)) {
         resyncs.fetch_add(1, std::memory_order_relaxed);
@@ -821,13 +833,13 @@ int main(int argc, char** argv) {
       connected.fetch_sub(1);
       if (options.measure_fanout) stats->trace.push_back({mdd::common::NowNs(), 0, 0});
     };
-    callbacks.on_timing = [&collecting, stats,
+    callbacks.on_timing = [&window = inprocess.window, stats,
                            trace = options.measure_fanout](const mdd::client::Timing& t) {
       // Snapshots and conflated batches refresh state but never count as
       // receiving every original event in the batch.
       if (trace)
         stats->trace.push_back({t.applied_ns, t.server_ns, t.snapshot || t.span > 1 ? 0 : t.seq});
-      if (collecting.load(std::memory_order_relaxed)) stats->timings.Record(t);
+      if (window.Contains(t.applied_ns)) stats->timings.Record(t);
     };
     session->SetCallbacks(std::move(callbacks));
 
@@ -876,9 +888,10 @@ int main(int argc, char** argv) {
     return count;
   };
   const auto receipts_before = receipts();
-  const auto initial_seq = source_seq();
   const auto begin_ns = mdd::common::NowNs();
-  inprocess.collecting_source.store(true);
+  const auto duration_ns = uint64_t{options.duration_sec} * 1'000'000'000;
+  const auto end_ns = begin_ns + duration_ns;
+  inprocess.window.Start(begin_ns, duration_ns);
   collecting.store(true);
   const auto start = std::chrono::steady_clock::now();
   const auto deadline = start + std::chrono::seconds(options.duration_sec);
@@ -917,9 +930,6 @@ int main(int argc, char** argv) {
     std::this_thread::sleep_until(deadline);
   const auto end = std::chrono::steady_clock::now();
   collecting.store(false);
-  inprocess.collecting_source.store(false);
-  const auto end_ns = mdd::common::NowNs();
-  const auto final_seq = source_seq();
   const auto receipts_written = receipts() - receipts_before;
   const auto cpu_after = std::clock();
   const auto interface_after = loopback_bytes();
@@ -945,10 +955,6 @@ int main(int argc, char** argv) {
   inprocess.Stop();
 
   const double elapsed_sec = std::chrono::duration<double>(end - start).count();
-  const uint64_t total_incrementals = incrementals.load();
-  const double throughput =
-      elapsed_sec > 0.0 ? static_cast<double>(total_incrementals) / elapsed_sec : 0.0;
-
   Measurements total;
   for (const auto& stats : session_stats) {
     if (stats.timings.StorageBytes() != histogram_bytes) {
@@ -958,6 +964,8 @@ int main(int argc, char** argv) {
     total.Merge(stats.timings);
   }
   std::cout << "latency_storage bytes_per_client=" << histogram_bytes << "\n";
+  const auto total_incrementals = total.incremental_apply.Samples();
+  const double throughput = static_cast<double>(total_incrementals) / options.duration_sec;
   for (const auto& [state, count] : observations)
     std::cout << "liveness state=" << state << " samples=" << count << "\n";
   std::cout << "=== mdd_loadtest summary ===\n";
@@ -1004,7 +1012,10 @@ int main(int argc, char** argv) {
     }
     std::cout << "\n";
     try {
-      PrintFanout(session_stats, begin_ns, end_ns, initial_seq, final_seq);
+      if (inprocess.final_seq - inprocess.initial_seq !=
+          inprocess.source_delay.Samples() + inprocess.source_anomalies)
+        throw std::invalid_argument("inconsistent source window");
+      PrintFanout(session_stats, begin_ns, end_ns, inprocess.initial_seq, inprocess.final_seq);
     } catch (const std::invalid_argument& ex) {
       std::cerr << "invalid measurement: " << ex.what() << "\n";
       return 2;
