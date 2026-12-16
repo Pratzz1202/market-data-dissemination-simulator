@@ -117,7 +117,11 @@ machine. It cannot establish physical-NIC or multicast behavior.
 
 ## Diagnose a quiet instrument
 
-The optional local monitor samples every 50 ms. Each observation concerns one
+The local monitor samples every 50 ms. With a remote --host, pass
+--server_metrics_endpoint http://host:8081/metrics and --stall_timeout_ms
+above 250. The client shares one scrape per sampling round across all
+subscriptions, then waits 50 ms. Missing or stale client identities and
+failed scrapes give UNKNOWN. Scraping introduces monitoring overhead. Each observation concerns one
 client and instrument. A callback running beyond the threshold takes precedence.
 Otherwise a stale source loop indicates a publisher stall. A long write, or
 stale client progress with queued data or exhausted credit, indicates downstream

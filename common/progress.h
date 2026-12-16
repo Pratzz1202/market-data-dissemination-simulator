@@ -1,6 +1,7 @@
 #pragma once
 #include <chrono>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace mdd::common {
@@ -12,6 +13,18 @@ inline uint64_t MonotonicNs() {
 inline uint64_t ElapsedNs(uint64_t since) {
   const auto now = MonotonicNs();
   return since && now >= since ? now - since : 0;
+}
+
+inline std::string MetricLabel(std::string_view raw) {
+  std::string label;
+  for (char c : raw) {
+    if (c == '\\' || c == '"') label += '\\';
+    if (c == '\n')
+      label += "\\n";
+    else
+      label += c;
+  }
+  return label;
 }
 
 // Durations are measured locally on each endpoint. Never compare the

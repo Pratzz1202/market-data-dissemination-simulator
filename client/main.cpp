@@ -45,6 +45,7 @@ struct CliOptions {
   uint32_t reconnect_delay_ms = 1000;
   uint32_t ping_interval_ms = 0;
   uint32_t read_timeout_ms = 5000;
+  uint32_t connect_timeout_ms = 2000;
   uint32_t max_inflight = 0;
   uint32_t max_ack_delay_ms = 0;
   bool conflate = false;
@@ -100,6 +101,12 @@ bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
       if (!next_number(&options->max_ack_delay_ms)) return false;
     } else if (arg == "--max_inflight") {
       if (!next_number(&options->max_inflight)) return false;
+    } else if (arg == "--connect_timeout_ms") {
+      if (!next_number(&options->connect_timeout_ms)) return false;
+      if (!options->connect_timeout_ms) {
+        *error = "--connect_timeout_ms must be positive";
+        return false;
+      }
     } else if (arg == "--read_timeout_ms") {
       if (!next_number(&options->read_timeout_ms)) return false;
     } else if (arg == "--ping_interval_ms") {
@@ -138,20 +145,22 @@ bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
 }
 
 void PrintUsage() {
-  std::cerr << "Usage: mdd_client --host <host:port> [options]\n"
-            << "  --subscribe <instrument>   (repeatable)\n"
-            << "  --depth <n>\n"
-            << "  --duration_sec <n>\n"
-            << "  --conflate  allow contiguous queue-tail replacement on overflow\n"
-            << "  --max_ack_delay_ms <ms>  batch receipts within a delivery window (default 0)\n"
-            << "  --max_inflight <n>        unacknowledged data messages per stream (0 disables)\n"
-            << "  --read_timeout_ms <n>     idle stream timeout (default 5000, 0 disables)\n"
-            << "  --ping_interval_ms <n>\n"
-            << "  --interactive\n"
-            << "  --no_reconnect\n"
-            << "  --reconnect_delay_ms <n>\n"
-            << "  --quiet                    suppress per-update logs\n"
-            << "  --help\n";
+  std::cerr
+      << "Usage: mdd_client --host <host:port> [options]\n"
+      << "  --subscribe <instrument>   (repeatable)\n"
+      << "  --depth <n>\n"
+      << "  --duration_sec <n>\n"
+      << "  --conflate  allow contiguous queue-tail replacement on overflow\n"
+      << "  --max_ack_delay_ms <ms>  batch receipts within a delivery window (default 0)\n"
+      << "  --max_inflight <n>        unacknowledged data messages per stream (0 disables)\n"
+      << "  --connect_timeout_ms <n>  first hello deadline with --no_reconnect (default 2000)\n"
+      << "  --read_timeout_ms <n>     idle stream timeout (default 5000, 0 disables)\n"
+      << "  --ping_interval_ms <n>\n"
+      << "  --interactive\n"
+      << "  --no_reconnect\n"
+      << "  --reconnect_delay_ms <n>\n"
+      << "  --quiet                    suppress per-update logs\n"
+      << "  --help\n";
 }
 
 void PrintInteractiveHelp() {
@@ -215,6 +224,8 @@ int main(int argc, char** argv) {
     }
   };
   session.SetCallbacks(std::move(callbacks));
+  const auto hello_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(options.connect_timeout_ms);
   session.Start();
 
   std::unordered_set<std::string> tracked_instruments;
@@ -322,6 +333,13 @@ int main(int argc, char** argv) {
 
   while (!g_stop.load()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    if (!options.auto_reconnect && !session.ReceivedHello() &&
+        std::chrono::steady_clock::now() >= hello_deadline) {
+      if (!failed.exchange(true)) std::cerr << "CONNECT_TIMEOUT\n";
+      g_stop.store(true);
+      break;
+    }
 
     if (options.duration_sec > 0) {
       const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(

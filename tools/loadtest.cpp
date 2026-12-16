@@ -1,5 +1,7 @@
+#include <fcntl.h>
 #include <grpcpp/grpcpp.h>
 #include <netdb.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -8,6 +10,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -32,6 +35,7 @@
 #include "server/instrument_config.h"
 #include "server/market_data_service.h"
 #include "tools/fanout.h"
+#include "tools/remote_progress.h"
 
 namespace {
 
@@ -277,9 +281,12 @@ bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
     return false;
   }
   if (options->stall_timeout_ms &&
-      (options->stall_timeout_ms <= 250 || options->inprocess_config.empty())) {
+      (options->stall_timeout_ms <= 250 ||
+       (options->inprocess_config.empty() && options->server_metrics_endpoint.empty()))) {
     if (error)
-      *error = "--stall_timeout_ms needs a local source and a threshold above the 250 ms heartbeat";
+      *error =
+          "--stall_timeout_ms needs a local source or --server_metrics_endpoint and a threshold "
+          "above 250 ms";
     return false;
   }
   if (options->loopback && options->inprocess_config.empty()) {
@@ -322,7 +329,7 @@ void PrintUsage() {
             << "  --depth <n>\n"
             << "  --snapshot_processing_delay_ms <ms>  fixed extra delay on slow clients\n"
             << "  --snapshot_ns_per_level <ns>  extra delay per snapshot level on both sides\n"
-            << "  --stall_timeout_ms <ms>  sample local per-symbol progress (0 disables)\n"
+            << "  --stall_timeout_ms <ms>  sample per-symbol progress (0 disables)\n"
             << "  --incremental_processing_delay_ms <ms>\n"
             << "  --slow_clients <n>  delay only the first n clients (default all)\n"
             << "  --conflate  allow contiguous queue-tail replacement on overflow\n"
@@ -373,7 +380,20 @@ bool ParseHttpEndpoint(const std::string& endpoint, HttpEndpoint* parsed, std::s
   return true;
 }
 
-bool FetchHttpBody(const HttpEndpoint& endpoint, std::string* body, std::string* error) {
+bool FetchHttpBody(const HttpEndpoint& endpoint, std::string* body, std::string* error,
+                   std::chrono::milliseconds budget = std::chrono::milliseconds(1000)) {
+  const auto deadline = std::chrono::steady_clock::now() + budget;
+  auto ready = [&](int fd, short events) {
+    while (true) {
+      const auto left =
+          std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+      if (left.count() <= 0) return false;
+      pollfd pfd{fd, events, 0};
+      const int result = ::poll(&pfd, 1, static_cast<int>(left.count()));
+      if (result < 0 && errno == EINTR) continue;
+      return result > 0;
+    }
+  };
   if (body == nullptr) {
     if (error != nullptr) {
       *error = "internal error: null body pointer";
@@ -395,13 +415,18 @@ bool FetchHttpBody(const HttpEndpoint& endpoint, std::string* body, std::string*
   }
 
   int socket_fd = -1;
-  for (addrinfo* ai = results; ai != nullptr; ai = ai->ai_next) {
-    socket_fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+  for (addrinfo* address = results; address != nullptr; address = address->ai_next) {
+    socket_fd = ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
     if (socket_fd < 0) {
       continue;
     }
-    if (::connect(socket_fd, ai->ai_addr, ai->ai_addrlen) == 0) {
-      break;
+    if (::fcntl(socket_fd, F_SETFL, O_NONBLOCK) == 0) {
+      if (::connect(socket_fd, address->ai_addr, address->ai_addrlen) == 0) break;
+      if (errno == EINPROGRESS && ready(socket_fd, POLLOUT)) {
+        int status = 0;
+        socklen_t size = sizeof(status);
+        if (!::getsockopt(socket_fd, SOL_SOCKET, SO_ERROR, &status, &size) && !status) break;
+      }
     }
     ::close(socket_fd);
     socket_fd = -1;
@@ -420,7 +445,13 @@ bool FetchHttpBody(const HttpEndpoint& endpoint, std::string* body, std::string*
 
   size_t sent = 0;
   while (sent < request.size()) {
+    if (!ready(socket_fd, POLLOUT)) {
+      ::close(socket_fd);
+      if (error) *error = "metrics write timed out";
+      return false;
+    }
     const ssize_t n = ::send(socket_fd, request.data() + sent, request.size() - sent, 0);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
     if (n <= 0) {
       ::close(socket_fd);
       if (error != nullptr) {
@@ -434,9 +465,18 @@ bool FetchHttpBody(const HttpEndpoint& endpoint, std::string* body, std::string*
   std::string response;
   char buffer[4096];
   while (true) {
+    if (!ready(socket_fd, POLLIN) || response.size() > size_t{4} * 1024 * 1024) {
+      ::close(socket_fd);
+      if (error) *error = "metrics timeout or response too large";
+      return false;
+    }
     const ssize_t n = ::recv(socket_fd, buffer, sizeof(buffer), 0);
-    if (n <= 0) {
-      break;
+    if (n == 0) break;
+    if (n < 0) {
+      if (errno == EINTR || errno == EAGAIN) continue;
+      ::close(socket_fd);
+      if (error) *error = "metrics read failed";
+      return false;
     }
     response.append(buffer, static_cast<size_t>(n));
   }
@@ -668,6 +708,7 @@ void PrintFanout(const std::vector<SessionStats>& stats, uint64_t begin, uint64_
 }  // namespace
 
 int main(int argc, char** argv) {
+  std::signal(SIGPIPE, SIG_IGN);
   CliOptions options;
   std::string parse_error;
   if (!ParseArgs(argc, argv, &options, &parse_error)) {
@@ -694,6 +735,12 @@ int main(int argc, char** argv) {
     mdd::common::Logger::Instance().SetMinLevel(mdd::common::LogLevel::kDebug);
   }
 
+  HttpEndpoint progress_endpoint;
+  if (options.stall_timeout_ms && options.inprocess_config.empty() &&
+      !ParseHttpEndpoint(options.server_metrics_endpoint, &progress_endpoint, &parse_error)) {
+    std::cerr << "error: " << parse_error << "\n";
+    return 1;
+  }
   InProcessHarness inprocess;
   if (!options.inprocess_config.empty()) {
     std::string inprocess_error;
@@ -838,6 +885,16 @@ int main(int argc, char** argv) {
   std::map<std::string_view, uint64_t> observations;
   if (options.stall_timeout_ms) {
     while (std::chrono::steady_clock::now() < deadline) {
+      std::optional<mdd::bench::RemoteProgress> remote;
+      if (!inprocess.service) {
+        std::string metrics;
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (!FetchHttpBody(progress_endpoint, &metrics, nullptr,
+                           std::min(remaining, std::chrono::milliseconds(100))))
+          metrics.clear();
+        remote.emplace(metrics);
+      }
       for (const auto& session : sessions) {
         for (const auto& id : options.instruments) {
           const auto reader = session->Progress(id);
@@ -845,8 +902,11 @@ int main(int argc, char** argv) {
             ++observations["UNKNOWN"];
             continue;
           }
-          const auto status = inprocess.service->Inspect(reader.client_id, id, reader.last_rx_ns,
-                                                         reader.callback_since_ns);
+          const auto status =
+              remote ? remote->Inspect(reader.client_id, id, reader.last_rx_ns,
+                                       reader.callback_since_ns)
+                     : inprocess.service->Inspect(reader.client_id, id, reader.last_rx_ns,
+                                                  reader.callback_since_ns);
           ++observations[status.Diagnose(uint64_t{options.stall_timeout_ms} * 1'000'000)];
         }
       }

@@ -44,6 +44,7 @@ class ClientConnection {
     uint64_t writing_since_ns = 0;
   };
   Progress Inspect(const std::string& id) const;
+  std::string QueueMetrics() const;
 
   // Replaces everything pending for the instrument with the given message
   // (reset-snapshot semantics: queued incrementals are stale once a newer

@@ -69,6 +69,21 @@ jobs:
           grep -E '^fanout generated=[1-9][0-9]* complete=[1-9]' tcp.txt
           grep -E '^resources .* payload_bytes=[1-9][0-9]* loopback_tx_bytes=[1-9]' tcp.txt
 
+      - name: Remote progress and one-shot client
+        run: |
+          ./build/mdd_server --config docs/bench_configs/burst_checked.json \
+            --address 127.0.0.1:50052 --health_port 18081 > server.log &
+          pid=$!
+          trap 'kill -TERM "$pid"; wait "$pid"' EXIT
+          curl --retry 5 --retry-connrefused --fail http://127.0.0.1:18081/readyz
+          ./build/mdd_client --no_reconnect --host 127.0.0.1:50052 --subscribe BTC-USD \
+            --duration_sec 1 --quiet
+          ./build/mdd_loadtest --host 127.0.0.1:50052 --instrument BTC-USD \
+            --clients 2 --server_metrics_endpoint http://127.0.0.1:18081/metrics \
+            --stall_timeout_ms 1000 --duration_sec 2 > remote.txt
+          grep -E '^liveness state=ACTIVE samples=[1-9]' remote.txt
+          grep -E '^client_counters delivered=[1-9].* errors=0 ' remote.txt
+
       - name: Record/replay smoke
         run: |
           ./build/mdd_server --config ./instruments.json --record_path /tmp/ci.record &

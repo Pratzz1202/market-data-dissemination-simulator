@@ -262,14 +262,9 @@ common::Progress MarketDataServiceImpl::Inspect(const std::string& client, const
 std::string MarketDataServiceImpl::ProgressMetrics() const {
   std::ostringstream out;
   for (const auto& [id, tick] : last_tick_) {
-    std::string label;
-    for (char c : id) {
-      if (c == '\\' || c == '"') label += '\\';
-      if (c == '\n')
-        label += "\\n";
-      else
-        label += c;
-    }
+    const auto label = common::MetricLabel(id);
+    out << "mdd_instrument_idle{instrument=\"" << label << "\"} "
+        << (simulator_.UpdatesPerSec(id) == 0) << "\n";
     out << "mdd_instrument_loop_stall_seconds{instrument=\"" << label << "\"} "
         << static_cast<double>(common::ElapsedNs(tick.load())) / 1e9 << "\n";
   }

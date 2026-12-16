@@ -96,7 +96,9 @@ client-specific envelope, so this change leaves MDD2 unchanged.
 
 ## Client exit status
 
-With --no_reconnect the CLI exits with status 2 on connection failure or
+With --no_reconnect the first server hello has a separate two-second
+deadline (--connect_timeout_ms). Disabling the idle watchdog does not
+disable this initial deadline. The CLI exits with status 2 on connection failure or
 unexpected stream termination. Ending a run before the first server hello
 also returns 2 in this mode. An intentional stop after a successful
 handshake exits normally. Retryable connection failures retain automatic

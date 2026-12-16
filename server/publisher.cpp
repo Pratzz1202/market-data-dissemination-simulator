@@ -43,10 +43,22 @@ ClientConnection::Progress Publisher::Inspect(const std::string& client,
   return connection ? connection->Inspect(id) : ClientConnection::Progress{};
 }
 
+std::string ClientConnection::QueueMetrics() const {
+  std::ostringstream out;
+  std::lock_guard lock(mu_);
+  for (const auto& [id, pending] : queues_) {
+    if (id == kControlChannel || !pending.generation) continue;
+    out << "mdd_pending{client_id=\"" << common::MetricLabel(client_id_) << "\",instrument=\""
+        << common::MetricLabel(id) << "\"} " << pending.messages.size() << "\n";
+  }
+  return out.str();
+}
+
 std::string Publisher::FlowMetrics() const {
   std::lock_guard lock(mu_);
   std::ostringstream out;
   for (const auto& [id, client] : clients_) {
+    out << client->QueueMetrics();
     const auto progress = client->Inspect("");
     out << "mdd_delivery_window_full{client_id=\"" << id << "\"} " << progress.full << "\n"
         << "mdd_write_seconds{client_id=\"" << id << "\"} "

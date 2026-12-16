@@ -16,6 +16,7 @@
 #include "common/metrics.h"
 #include "server/market_data_service.h"
 #include "tests/test_util.h"
+#include "tools/remote_progress.h"
 
 namespace {
 
@@ -449,15 +450,27 @@ int TestProgress() {
   };
   CHECK(
       WaitUntil([&] { return diagnose("IDLE") == "IDLE" && diagnose("BTC-USD") == "ACTIVE"; }, 2s));
+  auto from_scrape = [&](const std::string& id) {
+    const auto reader = client.Progress(id);
+    const mdd::bench::RemoteProgress remote(harness.Service().ProgressMetrics());
+    return remote.Inspect(reader.client_id, id, reader.last_rx_ns, reader.callback_since_ns)
+        .Diagnose(450'000'000);
+  };
+  CHECK(from_scrape("IDLE") == "IDLE");
+  CHECK(from_scrape("BTC-USD") == "ACTIVE");
+  CHECK(mdd::bench::RemoteProgress("").Inspect("client-1", "IDLE", 1, 0).Diagnose(450'000'000) ==
+        "UNKNOWN");
   const auto t = client.Progress("IDLE").last_rx_ns;
   CHECK(WaitUntil([&] { return client.Progress("IDLE").last_rx_ns > t; }, 2s));
   CHECK(client.GetInstrumentState("IDLE")->last_seq == 0);
   sleep_next = true;
   CHECK(WaitUntil([&] { return inside && diagnose("BTC-USD") == "INSTRUMENT_STALL"; }, 2s));
   CHECK(diagnose("IDLE") == "IDLE");
+  CHECK(from_scrape("BTC-USD") == "INSTRUMENT_STALL");
   CHECK(WaitUntil([&] { return !inside && diagnose("BTC-USD") == "ACTIVE"; }, 2s));
   pause_callback = true;
   CHECK(WaitUntil([&] { return diagnose("BTC-USD") == "CLIENT_CALLBACK_BLOCKED"; }, 2s));
+  CHECK(from_scrape("BTC-USD") == "CLIENT_CALLBACK_BLOCKED");
   client.Stop();
   opts.max_inflight = 1;
   opts.incremental_processing_delay_ms = 1000;
@@ -472,6 +485,10 @@ int TestProgress() {
                    .Diagnose(450'000'000) == "DOWNSTREAM_CONGESTION";
       },
       3s));
+  auto p = slow.Progress("BTC-USD");
+  const mdd::bench::RemoteProgress remote(harness.Service().ProgressMetrics());
+  CHECK(remote.Inspect(p.client_id, "BTC-USD", p.last_rx_ns, p.callback_since_ns)
+            .Diagnose(450'000'000) == "DOWNSTREAM_CONGESTION");
   slow.Stop();
   CHECK(harness.Service().ProgressMetrics().find("mdd_instrument_loop_stall_seconds") !=
         std::string::npos);
