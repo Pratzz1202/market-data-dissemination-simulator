@@ -78,6 +78,24 @@ int TestValidation() {
   invalid_rate.mutable_instruments(0)->set_updates_per_sec(1000000001);
   CHECK(!mdd::common::ValidateConfig(invalid_rate, &error));
 
+  auto idle = ValidConfig();
+  auto* def = idle.mutable_instruments(0);
+  def->set_updates_per_sec(0);
+  CHECK(mdd::common::ValidateConfig(idle, &error));
+  CHECK(mdd::server::BuildRuntimeConfig(idle).instruments[0].updates_per_sec == 0);
+  def->set_checksum_every_n(10);
+  CHECK(!mdd::common::ValidateConfig(idle, &error));
+  def->set_checksum_depth(UINT32_MAX);
+  CHECK(mdd::common::ValidateConfig(idle, &error));
+  def->set_burst_multiplier(5);
+  def->set_burst_period_ms(200);
+  def->set_burst_duty_ppm(100000);
+  CHECK(!mdd::common::ValidateConfig(idle, &error));
+  def->set_updates_per_sec(1000);
+  CHECK(mdd::common::ValidateConfig(idle, &error));
+  def->set_burst_multiplier(11);
+  CHECK(!mdd::common::ValidateConfig(idle, &error));
+
   auto duplicate = ValidConfig();
   *duplicate.add_instruments() = duplicate.instruments(0);
   CHECK(!mdd::common::ValidateConfig(duplicate, &error));
@@ -217,7 +235,15 @@ int TestHealthHttpServerFragmentation() {
   CHECK(metrics.find("HTTP/1.1 200 OK") == 0);
   CHECK(metrics.find("mdd_test_metric 1") != std::string::npos);
 
-  // Fragmented request split across delayed TCP writes must reassemble to 200 OK.
+  for (const std::string version : {"HTTP/", "HTTP/1.", "HTTP/1.10", "HTTP/2.0"}) {
+    const auto malformed = ExchangeOverSocketPair([&](int fd) {
+      const auto line = "GET /healthz " + version + "\r\n";
+      (void)::send(fd, line.data(), line.size(), 0);
+    });
+    CHECK(malformed.starts_with("HTTP/1.1 400"));
+  }
+
+  // Fragmented request split across delayed stream writes must reassemble to 200 OK.
   const std::string reassembled = ExchangeOverSocketPair([](int fd) {
     const std::string p1 = "GET /hea";
     const std::string p2 = "lthz?probe=1 HTTP/1.1\r\nHost: localhost\r\n\r\n";

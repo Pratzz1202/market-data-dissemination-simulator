@@ -1,0 +1,17 @@
+{
+  "resetProbabilityPpm": 0,
+  "instruments": [{
+    "instrumentId": "BTC-USD",
+    "publishDepth": 10,
+    "tickSize": 1,
+    "basePrice": 5000000,
+    "levelsPerSide": 250,
+    "updatesPerSec": 1000,
+    "volatility": 0.08,
+    "burstMultiplier": 5,
+    "burstPeriodMs": 200,
+    "burstDutyPpm": 100000,
+    "checksumEveryN": 100,
+    "checksumDepth": 10
+  }]
+}

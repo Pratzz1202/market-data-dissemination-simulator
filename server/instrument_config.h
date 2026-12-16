@@ -22,6 +22,11 @@ struct InstrumentRuntimeConfig {
   uint32_t levels_per_side = 0;
   uint32_t updates_per_sec = 0;
   double volatility = 0.0;
+  uint32_t burst_multiplier = 1;
+  uint32_t burst_period_ms = 0;
+  uint32_t burst_duty_ppm = 0;
+  uint32_t checksum_every_n = 0;
+  uint32_t checksum_depth = 0;
 };
 
 struct RuntimeConfig {

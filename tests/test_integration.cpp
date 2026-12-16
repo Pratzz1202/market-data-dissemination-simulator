@@ -81,6 +81,8 @@ class InProcessServerHarness {
     }
   }
 
+  mdd::server::MarketDataServiceImpl& Service() { return *service_; }
+
   std::shared_ptr<grpc::Channel> Channel() const { return channel_; }
 
  private:
@@ -406,6 +408,113 @@ int TestResyncWithoutSubscription() {
   return 0;
 }
 
+int TestProgress() {
+  using namespace std::chrono_literals;
+  auto cfg = BuildConfig(200);
+  auto idle = cfg.instruments.front();
+  idle.instrument_id = "IDLE";
+  idle.updates_per_sec = 0;
+  idle.checksum_depth = 10;
+  idle.checksum_every_n = 10;
+  cfg.instruments.push_back(idle);
+  std::atomic<bool> sleep_next{false}, inside{false};
+  mdd::server::ServiceOptions options;
+  options.on_generated = [&](const mdd::Incremental&) {
+    if (sleep_next.exchange(false)) {
+      inside = true;
+      std::this_thread::sleep_for(800ms);
+      inside = false;
+    }
+  };
+  InProcessServerHarness harness(cfg, 42, options);
+  mdd::client::ClientSessionOptions opts;
+  opts.channel_override = harness.Channel();
+  opts.verbose = false;
+  opts.max_inflight = 4;
+  std::atomic<bool> pause_callback{false};
+  mdd::client::ClientSession client(opts);
+  mdd::client::ClientSessionCallbacks cb;
+  cb.on_incremental = [&] {
+    if (pause_callback.exchange(false)) std::this_thread::sleep_for(800ms);
+  };
+  client.SetCallbacks(std::move(cb));
+  client.Subscribe("BTC-USD", 10);
+  client.Subscribe("IDLE", 10);
+  client.Start();
+  auto diagnose = [&](const std::string& id) {
+    auto p = client.Progress(id);
+    return harness.Service()
+        .Inspect(p.client_id, id, p.last_rx_ns, p.callback_since_ns)
+        .Diagnose(450'000'000);
+  };
+  CHECK(
+      WaitUntil([&] { return diagnose("IDLE") == "IDLE" && diagnose("BTC-USD") == "ACTIVE"; }, 2s));
+  const auto t = client.Progress("IDLE").last_rx_ns;
+  CHECK(WaitUntil([&] { return client.Progress("IDLE").last_rx_ns > t; }, 2s));
+  CHECK(client.GetInstrumentState("IDLE")->last_seq == 0);
+  sleep_next = true;
+  CHECK(WaitUntil([&] { return inside && diagnose("BTC-USD") == "INSTRUMENT_STALL"; }, 2s));
+  CHECK(diagnose("IDLE") == "IDLE");
+  CHECK(WaitUntil([&] { return !inside && diagnose("BTC-USD") == "ACTIVE"; }, 2s));
+  pause_callback = true;
+  CHECK(WaitUntil([&] { return diagnose("BTC-USD") == "CLIENT_CALLBACK_BLOCKED"; }, 2s));
+  client.Stop();
+  opts.max_inflight = 1;
+  opts.incremental_processing_delay_ms = 1000;
+  mdd::client::ClientSession slow(opts);
+  slow.Subscribe("BTC-USD", 10);
+  slow.Start();
+  CHECK(WaitUntil(
+      [&] {
+        auto p = slow.Progress("BTC-USD");
+        return harness.Service()
+                   .Inspect(p.client_id, "BTC-USD", p.last_rx_ns, p.callback_since_ns)
+                   .Diagnose(450'000'000) == "DOWNSTREAM_CONGESTION";
+      },
+      3s));
+  slow.Stop();
+  CHECK(harness.Service().ProgressMetrics().find("mdd_instrument_loop_stall_seconds") !=
+        std::string::npos);
+  return 0;
+}
+
+int TestConflatedFeed() {
+  using namespace std::chrono_literals;
+  auto cfg = BuildConfig(1000);
+  auto& inst = cfg.instruments.front();
+  inst.checksum_every_n = 3;
+  inst.checksum_depth = UINT32_MAX;
+  mdd::server::ServiceOptions options;
+  options.queue_limit_per_instrument = 3;
+  InProcessServerHarness harness(cfg, 42, options);
+  mdd::client::ClientSessionOptions opts;
+  opts.channel_override = harness.Channel();
+  opts.verbose = false;
+  opts.max_inflight = 4;
+  opts.max_ack_delay_ms = 5;
+  opts.incremental_processing_delay_ms = 5;
+  opts.conflate = true;
+  std::atomic<int> batches{0}, errors{0}, repairs{0}, timed{0};
+  mdd::client::ClientSession client(opts);
+  mdd::client::ClientSessionCallbacks cb;
+  cb.on_error = [&](const auto&) { ++errors; };
+  cb.on_resync_requested = [&](const auto&) { ++repairs; };
+  cb.on_incremental_msg = [&](const mdd::Incremental& inc) {
+    if (inc.conflated() && inc.has_book_crc32c()) ++batches;
+  };
+  cb.on_timing = [&](const mdd::client::Timing& t) {
+    if (!t.snapshot && t.intended_ns && t.intended_ns <= t.server_ns &&
+        t.server_ns <= t.applied_ns && t.applied_ns <= t.completed_ns)
+      ++timed;
+  };
+  client.SetCallbacks(std::move(cb));
+  client.Subscribe("BTC-USD", 10);
+  client.Start();
+  const bool ready = WaitUntil([&] { return batches >= 5; }, 5s);
+  client.Stop();
+  CHECK(ready && timed >= batches && !errors && !repairs);
+  return 0;
+}
 }  // namespace
 
 int main() {
@@ -413,6 +522,7 @@ int main() {
   std::ofstream null_log("/dev/null");
   mdd::common::Logger::Instance().SetOutput(&null_log);
 
+  if (TestProgress() || TestConflatedFeed()) return 1;
   if (TestClientBookMatchesServerBook() != 0) return 1;
   if (TestSubscribeSnapshotIncrementalOverGrpc() != 0) return 1;
   if (TestNoIncrementalsReachClient() != 0) return 1;

@@ -6,9 +6,11 @@
 
 namespace mdd::common {
 
-inline bool Follows(const mdd::Incremental& message, uint64_t last_seq) {
+inline bool Follows(const mdd::Incremental& message, uint64_t last_seq,
+                    bool allow_conflation = false) {
   return message.prev_seq() == last_seq && message.seq() > last_seq &&
-         message.seq() - last_seq == 1;
+         (message.conflated() ? allow_conflation && message.seq() - last_seq > 1
+                              : message.seq() - last_seq == 1);
 }
 
 // Validate the entire message before mutating a book. A bad second delta must

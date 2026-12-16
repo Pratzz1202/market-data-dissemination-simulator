@@ -1,5 +1,9 @@
+#include <poll.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 #include <iostream>
 #include <mutex>
@@ -42,6 +46,8 @@ struct CliOptions {
   uint32_t ping_interval_ms = 0;
   uint32_t read_timeout_ms = 5000;
   uint32_t max_inflight = 0;
+  uint32_t max_ack_delay_ms = 0;
+  bool conflate = false;
   uint32_t duration_sec = 0;
   bool interactive = false;
   bool quiet = false;
@@ -88,6 +94,10 @@ bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
       options->auto_reconnect = false;
     } else if (arg == "--reconnect_delay_ms") {
       if (!next_number(&options->reconnect_delay_ms)) return false;
+    } else if (arg == "--conflate") {
+      options->conflate = true;
+    } else if (arg == "--max_ack_delay_ms") {
+      if (!next_number(&options->max_ack_delay_ms)) return false;
     } else if (arg == "--max_inflight") {
       if (!next_number(&options->max_inflight)) return false;
     } else if (arg == "--read_timeout_ms") {
@@ -132,6 +142,8 @@ void PrintUsage() {
             << "  --subscribe <instrument>   (repeatable)\n"
             << "  --depth <n>\n"
             << "  --duration_sec <n>\n"
+            << "  --conflate  allow contiguous queue-tail replacement on overflow\n"
+            << "  --max_ack_delay_ms <ms>  batch receipts within a delivery window (default 0)\n"
             << "  --max_inflight <n>        unacknowledged data messages per stream (0 disables)\n"
             << "  --read_timeout_ms <n>     idle stream timeout (default 5000, 0 disables)\n"
             << "  --ping_interval_ms <n>\n"
@@ -164,6 +176,10 @@ int main(int argc, char** argv) {
     PrintUsage();
     return 1;
   }
+  if (options.max_ack_delay_ms && !options.max_inflight) {
+    std::cerr << "--max_ack_delay_ms requires positive --max_inflight\n";
+    return 1;
+  }
   if (options.help) {
     PrintUsage();
     return 0;
@@ -183,9 +199,22 @@ int main(int argc, char** argv) {
   session_options.reconnect_delay_ms = options.reconnect_delay_ms;
   session_options.read_timeout_ms = options.read_timeout_ms;
   session_options.max_inflight = options.max_inflight;
+  session_options.conflate = options.conflate;
+  session_options.max_ack_delay_ms = options.max_ack_delay_ms;
   session_options.verbose = !options.quiet;
 
   mdd::client::ClientSession session(session_options);
+  std::atomic<bool> failed{false};
+  mdd::client::ClientSessionCallbacks callbacks;
+  callbacks.on_error = [&](const std::string& code) {
+    if (code == "PERSISTENT_CHECKSUM_MISMATCH" || code == "PERSISTENT_INVALID_SNAPSHOT" ||
+        (!options.auto_reconnect && (code == "INVALID_SNAPSHOT_LIMIT" || code == "CONNECT_FAILED" ||
+                                     code == "STREAM_FAILED" || code == "STREAM_ENDED"))) {
+      if (!failed.exchange(true)) std::cerr << code << "\n";
+      g_stop.store(true);
+    }
+  };
+  session.SetCallbacks(std::move(callbacks));
   session.Start();
 
   std::unordered_set<std::string> tracked_instruments;
@@ -200,8 +229,22 @@ int main(int argc, char** argv) {
     PrintInteractiveHelp();
     command_thread = std::thread([&] {
       std::string line;
-      while (!g_stop.load() && std::getline(std::cin, line)) {
+      // A terminal session error must interrupt even a partial stdin line.
+      while (!g_stop.load()) {
+        pollfd in{STDIN_FILENO, POLLIN, 0};
+        const auto rc = ::poll(&in, 1, 100);
+        if (rc < 0 && errno != EINTR) break;
+        if (rc <= 0) continue;
+        char ch = 0;
+        const auto n = ::read(STDIN_FILENO, &ch, 1);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        if (ch != '\n') {
+          line += ch;
+          continue;
+        }
         std::istringstream iss(line);
+        line.clear();
         std::string cmd;
         iss >> cmd;
         if (cmd.empty()) {
@@ -322,5 +365,10 @@ int main(int argc, char** argv) {
   }
 
   session.Stop();
-  return 0;
+  // A duration limit, EOF or signal can race the initial handshake.
+  if (!options.auto_reconnect && !session.ReceivedHello() && !failed.load()) {
+    std::cerr << "NO_SERVER_HELLO\n";
+    return 2;
+  }
+  return failed.load() ? 2 : 0;
 }

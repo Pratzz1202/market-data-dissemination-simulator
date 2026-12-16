@@ -1,21 +1,17 @@
 #include "client/client_session.h"
 
+#include <algorithm>
 #include <chrono>
 #include <optional>
 #include <utility>
 
 #include "common/logging.h"
 #include "common/metrics.h"
+#include "common/progress.h"
 
 namespace mdd::client {
 
 namespace {
-uint64_t SteadyNowNs() {
-  const auto now =
-      std::chrono::time_point_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now());
-  return static_cast<uint64_t>(now.time_since_epoch().count());
-}
-
 // Separate from the gRPC writer so a blocked Write cannot prevent cancellation.
 // The monitor borrows the RPC context only until its thread has joined.
 class StreamWatch {
@@ -33,6 +29,7 @@ class StreamWatch {
         if (cv_.wait_until(lock, last + timeout_, [&] { return done_; })) break;
         if (last_read_ != last) continue;
         expired_ = true;
+        callback_blocked_ = session.CallbackActive();
         context.TryCancel();
         break;
       }
@@ -56,6 +53,9 @@ class StreamWatch {
     }
     return expired_;
   }
+  const char* Reason() const {
+    return callback_blocked_ ? "CLIENT_CALLBACK_BLOCKED" : "STREAM_TIMEOUT";
+  }
   ~StreamWatch() { Finish(); }
 
  private:
@@ -67,6 +67,7 @@ class StreamWatch {
   std::thread thread_;
   bool done_ = false;
   bool expired_ = false;
+  bool callback_blocked_ = false;
 };
 }  // namespace
 
@@ -87,6 +88,7 @@ void ClientSession::Start() {
     return;
   }
   stop_.store(false);
+  received_hello_.store(false);
   run_thread_ = std::thread([this] { Run(); });
 }
 
@@ -174,7 +176,7 @@ void ClientSession::Ping() {
     return;
   }
   mdd::ClientMsg msg;
-  msg.mutable_ping()->set_client_timestamp_ns(SteadyNowNs());
+  msg.mutable_ping()->set_client_timestamp_ns(common::MonotonicNs());
   Enqueue(msg);
 }
 
@@ -184,16 +186,47 @@ std::optional<InstrumentState> ClientSession::GetInstrumentState(
 }
 
 bool ClientSession::WaitInterruptible(uint32_t delay_ms) {
-  if (delay_ms == 0) {
+  return WaitNs(uint64_t{delay_ms} * 1'000'000);
+}
+bool ClientSession::WaitNs(uint64_t ns) {
+  if (ns == 0) {
     return !stop_.load();
   }
   std::unique_lock<std::mutex> lock(stop_mu_);
-  return !stop_cv_.wait_for(lock, std::chrono::milliseconds(delay_ms),
-                            [&] { return stop_.load(); });
+  return !stop_cv_.wait_for(lock, std::chrono::nanoseconds(ns), [&] { return stop_.load(); });
+}
+
+ReadProgress ClientSession::Progress(const std::string& id) const {
+  std::lock_guard lock(desired_mu_);
+  auto it = desired_subscriptions_.find(id);
+  return {client_id_, it == desired_subscriptions_.end() ? 0 : it->second.last_rx_ns,
+          callback_since_.load()};
+}
+
+void ClientSession::FlushAckLocked() {
+  if (latest_ <= acknowledged_) return;
+  outbound_queue_.emplace_back().set_consumed_through(latest_);
+  acknowledged_ = latest_;
+  queue_cv_.notify_one();
+}
+
+void ClientSession::Consume(uint64_t id) {
+  std::lock_guard lock(queue_mu_);
+  if (id <= latest_) return;
+  if (latest_ == acknowledged_)
+    ack_due_ =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(options_.max_ack_delay_ms);
+  latest_ = id;
+  if (!options_.max_ack_delay_ms ||
+      latest_ - acknowledged_ >= std::max(1u, options_.max_inflight / 2))
+    FlushAckLocked();
+  else
+    queue_cv_.notify_one();
 }
 
 void ClientSession::Enqueue(const mdd::ClientMsg& msg) {
   std::lock_guard<std::mutex> lock(queue_mu_);
+  if (msg.has_resync_request()) FlushAckLocked();
   outbound_queue_.push_back(msg);
   queue_cv_.notify_one();
 }
@@ -211,6 +244,7 @@ bool ClientSession::WriteInitialHandshake(
   payload->add_capabilities("auto_reconnect");
   payload->add_capabilities("watermark");
   payload->add_capabilities("generation");
+  if (options_.conflate) payload->add_capabilities("delta_conflation");
   return stream->Write(hello);
 }
 
@@ -221,16 +255,21 @@ bool ClientSession::WriteCurrentSubscriptions(
   {
     std::lock_guard<std::mutex> lock(queue_mu_);
     outbound_queue_.clear();
+    latest_ = acknowledged_ = 0;
+    ack_due_ = {};
+    peer_conflation_ = false;
   }
 
   std::unordered_map<std::string, DesiredSubscription> copy;
   {
     std::lock_guard<std::mutex> lock(desired_mu_);
     for (auto& [_, sub] : desired_subscriptions_) {
+      sub.last_rx_ns = 0;
       sub.invalid_snapshot_retries = 0;
       sub.unresolved_invalid_snapshot = false;
       sub.invalid_snapshot_failure_counted = false;
     }
+    client_id_.clear();
     copy = desired_subscriptions_;
     stream_connected_.store(true);
   }
@@ -267,6 +306,8 @@ void ClientSession::Run() {
         std::lock_guard<std::mutex> lock(stream_ctx_mu_);
         active_context_ = nullptr;
       }
+      if (!options_.auto_reconnect && !stop_.load() && callbacks_.on_error)
+        callbacks_.on_error("CONNECT_FAILED");
       if (!options_.auto_reconnect || !WaitInterruptible(options_.reconnect_delay_ms)) {
         break;
       }
@@ -276,7 +317,7 @@ void ClientSession::Run() {
     if (!WriteInitialHandshake(stream.get()) || !WriteCurrentSubscriptions(stream.get())) {
       stream->WritesDone();
       auto status = stream->Finish();
-      if (watch.Finish() && callbacks_.on_error) callbacks_.on_error("STREAM_TIMEOUT");
+      if (watch.Finish() && callbacks_.on_error) callbacks_.on_error(watch.Reason());
       {
         std::lock_guard<std::mutex> lock(stream_ctx_mu_);
         active_context_ = nullptr;
@@ -288,6 +329,8 @@ void ClientSession::Run() {
             {{"target", options_.target},
              {"grpc_code", common::ToString(static_cast<int64_t>(status.error_code()))}});
       }
+      if (!options_.auto_reconnect && !stop_.load() && callbacks_.on_error)
+        callbacks_.on_error("CONNECT_FAILED");
       if (stop_.load() || !options_.auto_reconnect) {
         break;
       }
@@ -322,9 +365,7 @@ void ClientSession::Run() {
       // Acknowledge consumption even when the generation is stale or the
       // message caused a resync. Only the apply engine advances book state.
       if (data && options_.max_inflight) {
-        mdd::ClientMsg receipt;
-        receipt.set_consumed_through(incoming.delivery_id());
-        Enqueue(receipt);
+        Consume(incoming.delivery_id());
       }
     }
 
@@ -348,7 +389,7 @@ void ClientSession::Run() {
     auto status = stream->Finish();
     if (watch.Finish() && !stop_.load()) {
       if (options_.verbose) common::Logger::Instance().Log("stream_timeout", {});
-      if (callbacks_.on_error) callbacks_.on_error("STREAM_TIMEOUT");
+      if (callbacks_.on_error) callbacks_.on_error(watch.Reason());
     }
     {
       std::lock_guard<std::mutex> lock(stream_ctx_mu_);
@@ -369,6 +410,8 @@ void ClientSession::Run() {
       RecordDisconnectInvalidSnapshotFailures();
     }
 
+    if (!options_.auto_reconnect && !stop_.load() && callbacks_.on_error)
+      callbacks_.on_error(status.ok() ? "STREAM_ENDED" : "STREAM_FAILED");
     if (stop_.load() || !options_.auto_reconnect) {
       break;
     }
@@ -383,8 +426,19 @@ void ClientSession::WriterLoop(grpc::ClientReaderWriter<mdd::ClientMsg, mdd::Ser
     mdd::ClientMsg outgoing;
     {
       std::unique_lock<std::mutex> lock(queue_mu_);
-      queue_cv_.wait(
-          lock, [&] { return stop_.load() || !stream_active->load() || !outbound_queue_.empty(); });
+      // The writer owns the only timed wait. A cancellation discards the
+      // stream's remaining credits rather than writing them on a new RPC.
+      while (!stop_.load() && stream_active->load()) {
+        if (latest_ > acknowledged_ && std::chrono::steady_clock::now() >= ack_due_)
+          FlushAckLocked();
+        if (!outbound_queue_.empty()) break;
+        if (latest_ > acknowledged_) {
+          const auto deadline = ack_due_;
+          queue_cv_.wait_until(lock, deadline);
+        } else {
+          queue_cv_.wait(lock);
+        }
+      }
       if (stop_.load() || !stream_active->load()) {
         break;
       }
@@ -397,19 +451,31 @@ void ClientSession::WriterLoop(grpc::ClientReaderWriter<mdd::ClientMsg, mdd::Ser
 
     if (!stream->Write(outgoing)) {
       stream_active->store(false);
+      std::lock_guard lock(stream_ctx_mu_);
+      if (active_context_) active_context_->TryCancel();
       break;
     }
+    if (outgoing.has_consumed_through()) ++receipts_written_;
   }
 }
 
 void ClientSession::RequestResync(const std::string& instrument_id, const std::string& reason,
                                   uint64_t last_seq_seen, uint64_t generation, bool retry) {
   {
-    std::lock_guard<std::mutex> lock(desired_mu_);
+    std::unique_lock<std::mutex> lock(desired_mu_);
     const auto sub = desired_subscriptions_.find(instrument_id);
     if (!stream_connected_.load() || sub == desired_subscriptions_.end() ||
         sub->second.generation != generation)
       return;
+    // A valid recovery snapshot alone does not prove that subsequent
+    // checkpoints agree. Bound peers that alternate repair and corruption.
+    if (reason == "CHECKSUM_MISMATCH" &&
+        ++sub->second.checksum_failures > options_.max_checksum_resyncs) {
+      lock.unlock();
+      Stop();
+      if (callbacks_.on_error) callbacks_.on_error("PERSISTENT_CHECKSUM_MISMATCH");
+      return;
+    }
     if (retry) apply_engine_.EndResync(instrument_id);
     if (!apply_engine_.BeginResync(instrument_id)) return;
     mdd::ClientMsg msg;
@@ -477,6 +543,40 @@ void ClientSession::RecordDisconnectInvalidSnapshotFailures() {
   }
 }
 
+void ClientSession::Deliver(const mdd::ServerMsg& msg, uint64_t apply_ns, uint64_t applied_ns) {
+  Timing t;
+  t.snapshot = msg.has_snapshot();
+  t.applied_ns = applied_ns;
+  t.apply_ns = apply_ns;
+  if (t.snapshot) {
+    const auto& s = msg.snapshot();
+    t.server_ns = s.server_timestamp_ns();
+    t.seq = s.snapshot_seq();
+    t.levels = static_cast<uint64_t>(s.bids_size()) + s.asks_size();
+  } else {
+    const auto& d = msg.incremental();
+    t.server_ns = d.server_timestamp_ns();
+    t.intended_ns = d.intended_timestamp_ns();
+    t.seq = d.seq();
+    t.span = d.seq() - d.prev_seq();
+  }
+  const auto& latency =
+      t.snapshot ? callbacks_.on_snapshot_latency_ns : callbacks_.on_incremental_latency_ns;
+  if (latency && t.server_ns && applied_ns >= t.server_ns) latency(applied_ns - t.server_ns);
+  const auto start = common::MonotonicNs();
+  callback_since_.store(start);
+  if (t.snapshot) {
+    if (callbacks_.on_snapshot) callbacks_.on_snapshot(msg.snapshot());
+  } else {
+    if (callbacks_.on_incremental_msg) callbacks_.on_incremental_msg(msg.incremental());
+    if (callbacks_.on_incremental) callbacks_.on_incremental();
+  }
+  t.callback_ns = common::MonotonicNs() - start;
+  t.completed_ns = common::NowNs();
+  callback_since_.store(0);
+  if (callbacks_.on_timing) callbacks_.on_timing(t);
+}
+
 void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
   // Check after any artificial delay, under the same lock as subscribe and
   // unsubscribe. Never hold this lock while calling user code.
@@ -484,10 +584,22 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
   auto current = [&](const std::string& id) {
     lock.lock();
     const auto it = desired_subscriptions_.find(id);
-    return it != desired_subscriptions_.end() && it->second.generation == msg.generation();
+    if (it == desired_subscriptions_.end() || it->second.generation != msg.generation())
+      return false;
+    it->second.last_rx_ns = common::MonotonicNs();
+    return true;
   };
   switch (msg.payload_case()) {
     case mdd::ServerMsg::kServerHello: {
+      received_hello_.store(true);
+      {
+        std::lock_guard guard(desired_mu_);
+        client_id_ = msg.server_hello().client_id();
+      }
+      peer_conflation_ =
+          options_.conflate && std::any_of(msg.server_hello().capabilities().begin(),
+                                           msg.server_hello().capabilities().end(),
+                                           [](const auto& c) { return c == "delta_conflation"; });
       if (options_.verbose) {
         common::Logger::Instance().Log(
             "server_hello_received",
@@ -498,7 +610,10 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
     }
     case mdd::ServerMsg::kWatermark: {
       if (!current(msg.watermark().instrument_id())) return;
-      const auto result = apply_engine_.OnWatermark(msg.watermark());
+      const auto& wm = msg.watermark();
+      const auto result = apply_engine_.OnWatermark(wm);
+      if (result.decision == ApplyDecision::kApplied)
+        desired_subscriptions_.at(wm.instrument_id()).checksum_failures = 0;
       lock.unlock();
       if (result.decision == ApplyDecision::kNeedResync) {
         RequestResync(msg.watermark().instrument_id(), result.reason, result.expected_prev,
@@ -508,8 +623,17 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
     }
     case mdd::ServerMsg::kSnapshot: {
       const auto& id = msg.snapshot().instrument_id();
+      const auto levels =
+          static_cast<uint64_t>(msg.snapshot().bids_size()) + msg.snapshot().asks_size();
+      const auto delay = uint64_t{options_.snapshot_processing_delay_ms} * 1'000'000 +
+                         levels * options_.snapshot_ns_per_level;
+      if (delay && !WaitNs(delay)) return;
       if (!current(id)) return;
-      const bool applied = apply_engine_.OnSnapshot(msg.snapshot());
+      bool mismatch = false;
+      const auto begin = common::MonotonicNs();
+      const bool applied = apply_engine_.OnSnapshot(msg.snapshot(), &mismatch);
+      const auto apply_ns = common::MonotonicNs() - begin;
+      const auto applied_ns = common::NowNs();
       auto sub_it = desired_subscriptions_.find(id);
       if (applied) {
         if (sub_it != desired_subscriptions_.end()) {
@@ -536,7 +660,8 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
         const uint64_t last_seq = apply_engine_.LastSeq(id).value_or(0);
         if (retries <= static_cast<uint64_t>(options_.max_invalid_snapshot_retries)) {
           lock.unlock();
-          RequestResync(id, "INVALID_SNAPSHOT", last_seq, msg.generation(), true);
+          RequestResync(id, mismatch ? "CHECKSUM_MISMATCH" : "INVALID_SNAPSHOT", last_seq,
+                        msg.generation(), true);
         } else {
           if (sub_it != desired_subscriptions_.end()) {
             sub_it->second.unresolved_invalid_snapshot = false;
@@ -574,19 +699,12 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
         }
         break;
       }
-      if (msg.snapshot().server_timestamp_ns() > 0 && callbacks_.on_snapshot_latency_ns) {
-        const auto now = common::NowNs();
-        if (now >= msg.snapshot().server_timestamp_ns())
-          callbacks_.on_snapshot_latency_ns(now - msg.snapshot().server_timestamp_ns());
-      }
+      Deliver(msg, apply_ns, applied_ns);
       if (options_.verbose) {
         common::Logger::Instance().Log(
             "snapshot_received", {{"instrument_id", msg.snapshot().instrument_id()},
                                   {"snapshot_seq", common::ToString(msg.snapshot().snapshot_seq())},
                                   {"is_reset", common::ToString(msg.snapshot().is_reset())}});
-      }
-      if (callbacks_.on_snapshot) {
-        callbacks_.on_snapshot(msg.snapshot());
       }
       break;
     }
@@ -596,29 +714,22 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
         return;
       }
       if (!current(msg.incremental().instrument_id())) return;
-      const auto result = apply_engine_.OnIncremental(msg.incremental());
+      const auto begin = common::MonotonicNs();
+      const auto result = apply_engine_.OnIncremental(msg.incremental(), peer_conflation_);
+      const auto apply_ns = common::MonotonicNs() - begin;
+      const auto applied_ns = common::NowNs();
       if (result.decision == ApplyDecision::kApplied) {
         const auto sub_it = desired_subscriptions_.find(msg.incremental().instrument_id());
         if (sub_it != desired_subscriptions_.end()) {
           sub_it->second.invalid_snapshot_failures = 0;
+          if (msg.incremental().has_book_crc32c()) sub_it->second.checksum_failures = 0;
           sub_it->second.unresolved_invalid_snapshot = false;
           sub_it->second.invalid_snapshot_failure_counted = false;
         }
       }
       lock.unlock();
       if (result.decision == ApplyDecision::kApplied) {
-        if (msg.incremental().server_timestamp_ns() > 0 && callbacks_.on_incremental_latency_ns) {
-          const auto now = common::NowNs();
-          if (now >= msg.incremental().server_timestamp_ns())
-            callbacks_.on_incremental_latency_ns(now - msg.incremental().server_timestamp_ns());
-        }
-        if (callbacks_.on_incremental_msg) {
-          callbacks_.on_incremental_msg(msg.incremental());
-        }
-        if (callbacks_.on_incremental) {
-          callbacks_.on_incremental();
-        }
-
+        Deliver(msg, apply_ns, applied_ns);
         if (options_.verbose) {
           common::Logger::Instance().LogDebug("incremental_applied",
                                               {{"instrument_id", msg.incremental().instrument_id()},
@@ -660,7 +771,7 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
       break;
     }
     case mdd::ServerMsg::kPong: {
-      const uint64_t now = SteadyNowNs();
+      const uint64_t now = common::MonotonicNs();
       const uint64_t sent = msg.pong().client_timestamp_ns();
       const uint64_t rtt = now >= sent ? now - sent : 0;
       if (options_.verbose) {

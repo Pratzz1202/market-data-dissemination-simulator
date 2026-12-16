@@ -459,9 +459,124 @@ int ExerciseInvalidSnapshotLimitAndFastStop() {
   CHECK(boundary_peer.resyncs == 1);
   return 0;
 }
+
+// End the first RPC on a sub-threshold ACK. The second must also start
+// at one, then deliver a cumulative receipt for the next two frames.
+class ReceiptPeer final : public mdd::MarketDataService::Service {
+ public:
+  std::atomic<int> attempts{0}, acks{0}, errors{0};
+  grpc::Status Stream(grpc::ServerContext*,
+                      grpc::ServerReaderWriter<mdd::ServerMsg, mdd::ClientMsg>* stream) override {
+    const auto attempt = ++attempts;
+    mdd::ClientMsg req;
+    uint64_t gen = 0, last = 0;
+    auto send = [&](uint64_t id) {
+      auto msg = Image(gen, id);
+      msg.set_delivery_id(id);
+      return stream->Write(msg);
+    };
+    while (stream->Read(&req)) {
+      if (req.has_subscribe()) {
+        gen = req.subscribe().generation();
+        if (!send(1)) break;
+      }
+      if (!req.has_consumed_through()) continue;
+      const auto id = req.consumed_through();
+      if (id <= last || id > 3) ++errors;
+      ++acks;
+      last = id;
+      if (attempt == 1) {
+        if (id != 1) ++errors;
+        break;
+      }
+      if (id == 1 && (!send(2) || !send(3))) break;
+      if (id == 3) done = true;
+    }
+    return grpc::Status::OK;
+  }
+  std::atomic<bool> done{false};
+};
+
+int TestReceipts() {
+  ReceiptPeer peer;
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&peer);
+  auto server = builder.BuildAndStart();
+  CHECK(server);
+  mdd::client::ClientSessionOptions options;
+  options.verbose = false;
+  options.max_inflight = 4;
+  options.max_ack_delay_ms = 10;
+  options.reconnect_delay_ms = 5;
+  options.channel_override = server->InProcessChannel(grpc::ChannelArguments{});
+  mdd::client::ClientSession session(options);
+  session.Subscribe("X", 5);
+  session.Start();
+  const auto done = Wait([&] { return peer.done.load(); });
+  session.Stop();
+  server->Shutdown();
+  CHECK(done && peer.attempts == 2 && !peer.errors && peer.acks >= 3 && peer.acks <= 4);
+  CHECK(session.ReceiptsWritten() == static_cast<uint64_t>(peer.acks.load()));
+  return 0;
+}
+
+class CorruptPeer final : public mdd::MarketDataService::Service {
+ public:
+  std::atomic<int> repairs{0};
+  grpc::Status Stream(grpc::ServerContext*,
+                      grpc::ServerReaderWriter<mdd::ServerMsg, mdd::ClientMsg>* stream) override {
+    mdd::ClientMsg req;
+    uint64_t gen = 0;
+    while (stream->Read(&req)) {
+      if (req.has_subscribe())
+        gen = req.subscribe().generation();
+      else if (req.has_resync_request() && req.resync_request().reason() == "CHECKSUM_MISMATCH")
+        ++repairs;
+      else
+        continue;
+      if (!stream->Write(Image(gen, 1))) break;
+      mdd::ServerMsg bad;
+      bad.set_generation(gen);
+      auto* mark = bad.mutable_watermark();
+      mark->set_instrument_id("X");
+      mark->set_seq(1);
+      mark->set_checksum_depth(1);
+      mark->set_book_crc32c(42);
+      if (!stream->Write(bad)) break;
+    }
+    return grpc::Status::OK;
+  }
+};
+
+int TestCorruptPeer() {
+  CorruptPeer peer;
+  grpc::ServerBuilder builder;
+  builder.RegisterService(&peer);
+  auto server = builder.BuildAndStart();
+  CHECK(server);
+  mdd::client::ClientSessionOptions options;
+  options.verbose = false;
+  options.max_checksum_resyncs = 2;
+  options.channel_override = server->InProcessChannel(grpc::ChannelArguments{});
+  std::atomic<int> terminal{0};
+  mdd::client::ClientSession session(options);
+  mdd::client::ClientSessionCallbacks cb;
+  cb.on_error = [&](const std::string& code) {
+    if (code == "PERSISTENT_CHECKSUM_MISMATCH") ++terminal;
+  };
+  session.SetCallbacks(std::move(cb));
+  session.Subscribe("X", 1);
+  session.Start();
+  const bool done = Wait([&] { return terminal == 1; });
+  session.Stop();
+  server->Shutdown();
+  CHECK(done && peer.repairs == 2);
+  return 0;
+}
 }  // namespace
 
 int main() {
+  if (TestReceipts() || TestCorruptPeer()) return 1;
   if (Exercise(false) != 0) return 1;
   if (Exercise(true) != 0) return 1;
   return ExerciseInvalidSnapshotLimitAndFastStop();

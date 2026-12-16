@@ -1,0 +1,15 @@
+latency_storage bytes_per_client=1533784
+=== mdd_loadtest summary ===
+mode=inprocess max_inflight=0 host=local clients=1 instruments=1 depth=10 warmup_sec=1 duration_sec=60 slow_clients=0 snapshot_processing_delay_ms=0 snapshot_ns_per_level=0 max_ack_delay_ms=0 conflate=0 incremental_processing_delay_ms=0
+delivered_incrementals_per_sec=9991.47  (sum across all clients; per-client rate = this / clients)
+incremental_latency_ns samples=599495 p50=9000 p99=38976 p999=2297856 min=5000 max=32262000 overflow_samples=0
+snapshot_latency_ns samples=2 p50=1055744 p99=12320768 p999=12320768 min=1056000 max=12326000 overflow_samples=0
+applied_scheduling_delay_ns samples=599495 p50=22496 p99=33024 p999=3715072 min=291 max=31129125 overflow_samples=0
+callback_ns samples=599495 p50=41 p99=42 p999=167 min=0 max=31292 overflow_samples=0
+scheduled_to_completed_ns samples=599495 p50=32032 p99=69248 p999=6799360 min=6625 max=44815750 overflow_samples=0
+snapshot_apply_ns samples=2 p50=4372 p99=8248 p999=8248 min=4375 max=8250 overflow_samples=0
+incremental_apply_ns samples=599495 p50=125 p99=291 p999=792 min=0 max=11105833 overflow_samples=0
+recovery receipts=0 conflated_frames=0 folded_events=0 clock_anomalies=0 snapshot_levels=143
+client_counters delivered=599495 resyncs=0 errors=0 peak_connected=1
+server_counters_delta backpressure_drops=2 superseded=510 loss_simulated_drops=0 resyncs_served=0 incrementals_enqueued=600005
+server_incremental_rate_per_sec=10000

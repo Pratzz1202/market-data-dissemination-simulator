@@ -5,7 +5,10 @@
 #include <limits>
 #include <stdexcept>
 
+#include "common/crc32c.h"
 #include "common/logging.h"
+#include "common/progress.h"
+#include "common/schedule.h"
 
 namespace mdd::server {
 
@@ -47,6 +50,10 @@ Simulator::Simulator(RuntimeConfig config, uint64_t seed) : config_(std::move(co
             (std::numeric_limits<int64_t>::max() - cfg.base_price) / static_cast<int64_t>(levels)) {
       throw std::invalid_argument("invalid simulator price range for " + cfg.instrument_id);
     }
+    if (!common::Schedule::Valid(cfg.updates_per_sec, cfg.burst_multiplier, cfg.burst_period_ms,
+                                 cfg.burst_duty_ppm) ||
+        (!cfg.checksum_every_n != !cfg.checksum_depth))
+      throw std::invalid_argument("invalid schedule or checksum configuration");
     state.config = cfg;
     state.mid_price = cfg.base_price;
     state.rng.seed(seed + static_cast<uint64_t>(i * 9973 + 1));
@@ -199,7 +206,8 @@ BookUpdate Simulator::GenerateBookUpdate(InstrumentState* state) {
   return BookUpdate{effective_side, UpdateType::kUpsert, price, size_dist(state->rng)};
 }
 
-mdd::Incremental Simulator::GenerateIncremental(const std::string& instrument_id) {
+mdd::Incremental Simulator::GenerateIncremental(const std::string& instrument_id,
+                                                uint64_t due_steady_ns) {
   auto* state_ptr = FindState(instrument_id);
   if (state_ptr == nullptr) {
     throw std::runtime_error("unknown instrument: " + instrument_id);
@@ -221,8 +229,18 @@ mdd::Incremental Simulator::GenerateIncremental(const std::string& instrument_id
   incremental.set_instrument_id(instrument_id);
   incremental.set_prev_seq(prev_seq);
   incremental.set_seq(state.seq);
+  // Measure lateness entirely on the steady clock. Anchor each deadline
+  // to its own generation timestamp so wall-clock slew cannot accumulate.
+  const uint64_t late = common::ElapsedNs(due_steady_ns);
   incremental.set_server_timestamp_ns(common::NowNs());
+  if (due_steady_ns && late < incremental.server_timestamp_ns())
+    incremental.set_intended_timestamp_ns(incremental.server_timestamp_ns() - late);
   *incremental.add_updates() = ToProto(update);
+  if (state.config.checksum_every_n && state.seq % state.config.checksum_every_n == 0) {
+    incremental.set_checksum_depth(state.config.checksum_depth);
+    incremental.set_book_crc32c(
+        common::BookChecksum(state.book.Bids(), state.book.Asks(), state.config.checksum_depth));
+  }
   return incremental;
 }
 
@@ -256,7 +274,28 @@ mdd::Snapshot Simulator::BuildSnapshot(const std::string& instrument_id, uint32_
     level->set_size(ask.size);
   }
 
+  if (state.config.checksum_depth) {
+    const auto depth = depth_override ? std::min(depth_override, state.config.checksum_depth)
+                                      : state.config.checksum_depth;
+    snapshot.set_checksum_depth(depth);
+    snapshot.set_book_crc32c(common::BookChecksum(state.book.Bids(), state.book.Asks(), depth));
+  }
   return snapshot;
+}
+
+mdd::Watermark Simulator::BuildWatermark(const std::string& id) const {
+  const auto* state = FindState(id);
+  if (!state) throw std::invalid_argument("unknown instrument");
+  std::lock_guard lock(state->mu);
+  mdd::Watermark wm;
+  wm.set_instrument_id(id);
+  wm.set_seq(state->seq);
+  if (state->config.checksum_depth) {
+    wm.set_checksum_depth(state->config.checksum_depth);
+    wm.set_book_crc32c(
+        common::BookChecksum(state->book.Bids(), state->book.Asks(), wm.checksum_depth()));
+  }
+  return wm;
 }
 
 bool Simulator::ShouldEmitReset(const std::string& instrument_id) {

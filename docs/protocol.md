@@ -14,7 +14,7 @@ is additive. Old peers cannot rely on quiet-period gap detection.
 | --- | --- |
 | Subscribe | Send the full book at sequence S. Requested depth affects display only. |
 | Snapshot | Require ordered, unique prices per side, nonnegative prices and positive sizes. Reject a lower sequence within the subscription. A valid snapshot replaces both sides and clears pending recovery. |
-| Incremental | Require `prev_seq == S` and `seq == S + 1`. Validate every delta before changing any level. |
+| Ordinary incremental | Require `prev_seq == S` and `seq == S + 1`. Validate every delta before changing any level. |
 | Gap, duplicate, invalid batch or missing baseline | Request one resync. Ignore incrementals while waiting. An invalid replacement snapshot triggers another request. |
 | Watermark | Request a snapshot if the latest generated sequence exceeds S or there is no baseline. A watermark never advances the book. |
 | Unsubscribe | Clear the local book immediately. Purge pending data on the server and acknowledge on the control queue. |
@@ -30,6 +30,50 @@ A pending snapshot occupies one slot. A watermark yields its slot to data.
 The separate control queue holds up to 256 replies. Overflow cancels the
 stream. The client outbound command queue and transport buffers have no
 application-level byte limit.
+
+## Conflation on overflow
+
+Both peers must advertise `delta_conflation`. Enable it with `--conflate` on the
+client. Only the last unsent incremental of a full queue is eligible.
+Its instrument and active generation must match. The new source delta
+must advance the tail by exactly one. A missing transition causes a reset.
+An activation replaces the pending queue and changes its generation.
+
+Within each side the last operation at a price wins. A clear discards
+preceding changes on that side and is emitted before its surviving changes.
+The budget is half the combined bid and ask level count of the last
+snapshot. Exceeding it, losing continuity or lacking a suitable tail
+falls back to a full snapshot. This implementation rebuilds ordered maps
+of touched prices on each merge. It can cost more CPU than a snapshot.
+
+Only a negotiated, explicitly flagged batch can span multiple sequences.
+Its `prev_seq` must equal the client's last applied sequence. The batch uses
+the last source event's timestamps. It refreshes state but earns no
+individual event coverage credit. Strict source replay continues to
+require unit steps.
+
+## Live state checks
+
+Configure both `checksumEveryN` and `checksumDepth` or leave both zero.
+Snapshots, idle watermarks and every Nth generated update carry CRC32C.
+The input is little-endian 64-bit price and quantity pairs, bids descending,
+then a zero pair, then asks ascending. Quantities are positive. Depth K
+covers the top K levels of each side. Use 4294967295 for all levels.
+A checksum value of zero is distinct from an absent field.
+
+A batch crossing a checkpoint must carry a CRC for its **final** sequence.
+The publisher computes this lazily under the instrument publish lock and
+shares the result across clients for that update. A mismatch invalidates
+the affected live view and requests recovery. Invalid snapshots are checked
+before replacing the existing state. Three successive checksum repairs
+without a verified incremental or matching watermark exhaust the default
+budget on the next mismatch. The CLI exits with a nonzero status for a
+persistent checksum or snapshot failure.
+
+Only divergence that persists in the checked levels until verification
+can be detected. Transport queues can delay checks indefinitely. CRC32C
+is a diagnostic, with possible collisions. Record framing has a separate
+CRC covering the stored bytes.
 
 ## Leaving and rejoining the same instrument
 
@@ -49,6 +93,14 @@ may still finish after unsubscribe.
 with generation zero. New clients reject untagged data with
 `MISSING_GENERATION` and cancel the RPC. The source recording has no
 client-specific envelope, so this change leaves MDD2 unchanged.
+
+## Client exit status
+
+With --no_reconnect the CLI exits with status 2 on connection failure or
+unexpected stream termination. Ending a run before the first server hello
+also returns 2 in this mode. An intentional stop after a successful
+handshake exits normally. Retryable connection failures retain automatic
+reconnection in the default mode.
 
 ## When a stream goes silent
 
@@ -88,6 +140,15 @@ window rejects unnumbered data with `MISSING_DELIVERY_ID`.
 The limit covers all instruments on that stream. A slow handler for one
 symbol can consume capacity that another symbol needs. A peer that
 answers pings but never returns delivery credit can stall data progress.
+
+With a positive window, --max_ack_delay_ms enables cumulative receipts.
+The writer flushes after half the window (rounded down, minimum one),
+when the first unacknowledged delivery reaches its deadline, or before
+queueing a resync. The default zero delay acknowledges each frame. The
+timer bounds batching time only. A blocked gRPC write can delay a receipt.
+An invalid receipt generates INVALID_RECEIPT without granting credit or
+closing the stream. Cancellation discards pending credits. A new stream
+starts with fresh counters and no active deadline.
 
 ## Recordings
 

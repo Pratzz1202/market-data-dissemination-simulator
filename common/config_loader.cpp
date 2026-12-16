@@ -8,6 +8,7 @@
 #include <sstream>
 #include <unordered_set>
 
+#include "common/schedule.h"
 #include "google/protobuf/util/json_util.h"
 
 namespace mdd::common {
@@ -36,6 +37,19 @@ bool ValidateConfig(const mdd::InstrumentsConfig& config, std::string* error) {
     if (instrument.instrument_id() == "__control__" || instrument.updates_per_sec() > 1000000000 ||
         (instrument.levels_per_side() == 0 && instrument.publish_depth() > UINT32_MAX / 2)) {
       if (error != nullptr) *error = "reserved instrument id or invalid rate/depth";
+      return false;
+    }
+    const uint32_t rate =
+        instrument.has_updates_per_sec()
+            ? instrument.updates_per_sec()
+            : (config.default_updates_per_sec() ? config.default_updates_per_sec() : 100);
+    if (!Schedule::Valid(rate,
+                         instrument.has_burst_multiplier() ? instrument.burst_multiplier() : 1,
+                         instrument.burst_period_ms(), instrument.burst_duty_ppm()) ||
+        (instrument.checksum_every_n() == 0) != (instrument.checksum_depth() == 0)) {
+      if (error)
+        *error = "invalid burst schedule or incomplete checksum configuration for " +
+                 instrument.instrument_id();
       return false;
     }
     if (!seen_ids.insert(instrument.instrument_id()).second) {

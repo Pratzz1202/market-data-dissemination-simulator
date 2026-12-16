@@ -1,10 +1,13 @@
 #include "server/market_data_service.h"
 
+#include <algorithm>
 #include <chrono>
+#include <sstream>
 #include <stdexcept>
 
 #include "common/logging.h"
 #include "common/metrics.h"
+#include "common/schedule.h"
 
 namespace mdd::server {
 
@@ -14,6 +17,8 @@ MarketDataServiceImpl::MarketDataServiceImpl(RuntimeConfig runtime_config, uint6
       options_(std::move(options)),
       simulator_(runtime_config_, seed),
       publisher_(&subscriptions_) {
+  publisher_.SetCheckpointProvider(
+      [this](const std::string& id) { return simulator_.BuildWatermark(id); });
   publisher_.SetSnapshotProvider(
       [this](const std::string& instrument_id, bool is_reset, const std::string& reason) {
         return simulator_.BuildSnapshot(instrument_id, 0, is_reset, reason);
@@ -21,6 +26,7 @@ MarketDataServiceImpl::MarketDataServiceImpl(RuntimeConfig runtime_config, uint6
 
   for (const auto& instrument_id : simulator_.InstrumentIds()) {
     publish_mu_[instrument_id];
+    last_tick_[instrument_id].store(0);
   }
 
   if (!options_.record_path.empty()) {
@@ -49,8 +55,8 @@ void MarketDataServiceImpl::StartSimulation() {
     }
   }
 
-  for (const auto& instrument_id : simulator_.InstrumentIds()) {
-    simulator_threads_.emplace_back([this, instrument_id] { RunInstrumentLoop(instrument_id); });
+  for (const auto& cfg : runtime_config_.instruments) {
+    simulator_threads_.emplace_back([this, &cfg] { RunInstrumentLoop(cfg); });
   }
 }
 
@@ -85,6 +91,8 @@ grpc::Status MarketDataServiceImpl::Stream(
   mdd::ServerMsg hello;
   auto* server_hello = hello.mutable_server_hello();
   server_hello->set_schema_version(1);
+  server_hello->set_client_id(client_id);
+  server_hello->add_capabilities("delta_conflation");
   server_hello->set_server_build_id(options_.server_build_id);
   server_hello->add_capabilities("snapshot_incremental_v1");
   server_hello->add_capabilities("resync");
@@ -97,7 +105,11 @@ grpc::Status MarketDataServiceImpl::Stream(
   mdd::ClientMsg incoming;
   bool first = true;
   while (stream->Read(&incoming)) {
-    if (first && incoming.has_hello()) connection->SetWindow(incoming.hello().max_inflight());
+    if (first && incoming.has_hello()) {
+      connection->SetWindow(incoming.hello().max_inflight());
+      for (const auto& cap : incoming.hello().capabilities())
+        if (cap == "delta_conflation") connection->EnableConflation();
+    }
     first = false;
     switch (incoming.payload_case()) {
       case mdd::ClientMsg::kHello: {
@@ -237,14 +249,45 @@ void MarketDataServiceImpl::HandlePing(const std::string& client_id, const mdd::
   publisher_.SendControl(client_id, msg);
 }
 
-void MarketDataServiceImpl::RunInstrumentLoop(const std::string& instrument_id) {
-  const uint32_t updates_per_sec = simulator_.UpdatesPerSec(instrument_id);
-  const auto period =
-      std::chrono::nanoseconds(1000000000ull / std::max<uint32_t>(1, updates_per_sec));
+common::Progress MarketDataServiceImpl::Inspect(const std::string& client, const std::string& id,
+                                                uint64_t last_rx, uint64_t callback_since) const {
+  const auto tick = last_tick_.at(id).load();
+  const auto p = publisher_.Inspect(client, id);
+  return {common::ElapsedNs(tick),           common::ElapsedNs(last_rx),
+          common::ElapsedNs(callback_since), common::ElapsedNs(p.writing_since_ns),
+          p.full || p.pending > 0,           simulator_.UpdatesPerSec(id) == 0,
+          tick && last_rx && !client.empty()};
+}
+
+std::string MarketDataServiceImpl::ProgressMetrics() const {
+  std::ostringstream out;
+  for (const auto& [id, tick] : last_tick_) {
+    std::string label;
+    for (char c : id) {
+      if (c == '\\' || c == '"') label += '\\';
+      if (c == '\n')
+        label += "\\n";
+      else
+        label += c;
+    }
+    out << "mdd_instrument_loop_stall_seconds{instrument=\"" << label << "\"} "
+        << static_cast<double>(common::ElapsedNs(tick.load())) / 1e9 << "\n";
+  }
+  return out.str() + publisher_.FlowMetrics();
+}
+
+void MarketDataServiceImpl::RunInstrumentLoop(const InstrumentRuntimeConfig& cfg) {
+  const auto& instrument_id = cfg.instrument_id;
+  auto& tick = last_tick_.at(instrument_id);
   using Clock = std::chrono::steady_clock;
   constexpr auto heartbeat = std::chrono::milliseconds(250);
-  auto next = Clock::now();
-  auto check_at = next + heartbeat;
+  const common::Schedule schedule(cfg.updates_per_sec, cfg.burst_multiplier, cfg.burst_period_ms,
+                                  cfg.burst_duty_ppm);
+  const auto start = Clock::now();
+  tick.store(common::MonotonicNs());
+  auto next = cfg.updates_per_sec ? start : Clock::time_point::max();
+  uint64_t index = 0;
+  auto check_at = start + heartbeat;
   std::mutex& publish_mu = publish_mu_.at(instrument_id);
   auto& logger = common::Logger::Instance();
 
@@ -254,13 +297,17 @@ void MarketDataServiceImpl::RunInstrumentLoop(const std::string& instrument_id) 
     const auto now = Clock::now();
     try {
       std::lock_guard<std::mutex> publish_lock(publish_mu);
+      tick.store(common::MonotonicNs());
       if (now >= check_at) {
         check_at = now + heartbeat;
-        publisher_.PublishWatermark(instrument_id, simulator_.CurrentSeq(instrument_id));
+        publisher_.PublishWatermark(simulator_.BuildWatermark(instrument_id));
       }
       if (now < next) continue;
-      next += period;
-      const auto incremental = simulator_.GenerateIncremental(instrument_id);
+      const auto due =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(next.time_since_epoch()).count();
+      next = start + schedule.Offset(++index);
+      const auto incremental = simulator_.GenerateIncremental(instrument_id, due);
+      if (options_.on_generated) options_.on_generated(incremental);
 
       // The record stream captures generated truth. --drop_every_n simulates
       // publish loss only, so dropped seqs are still recorded and replays

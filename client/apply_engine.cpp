@@ -3,6 +3,18 @@
 #include "common/feed_validation.h"
 
 namespace mdd::client {
+namespace {
+template <class Msg>
+bool Verified(const OrderBookView& book, const Msg& msg) {
+  if (!msg.checksum_depth()) return !msg.has_book_crc32c();
+  return msg.has_book_crc32c() && book.Checksum(msg.checksum_depth()) == msg.book_crc32c();
+}
+ApplyResult Mismatch(InstrumentState& state) {
+  state.book.Clear();
+  state.has_seq = false;
+  return {ApplyDecision::kNeedResync, "CHECKSUM_MISMATCH", state.last_seq, 0, 0};
+}
+}  // namespace
 
 void ApplyEngine::SetSubscribed(const std::string& instrument_id, uint32_t depth) {
   std::lock_guard<std::mutex> lock(mu_);
@@ -24,20 +36,27 @@ void ApplyEngine::OnUnsubscribed(const std::string& instrument_id) {
   it->second.book.Clear();
 }
 
-bool ApplyEngine::OnSnapshot(const mdd::Snapshot& snapshot) {
+bool ApplyEngine::OnSnapshot(const mdd::Snapshot& snapshot, bool* mismatch) {
+  if (mismatch) *mismatch = false;
   std::lock_guard<std::mutex> lock(mu_);
   auto it = states_.find(snapshot.instrument_id());
   if (it == states_.end() || !it->second.subscribed || !common::ValidSnapshot(snapshot))
     return false;
   auto& state = it->second;
-  if (state.has_seq && snapshot.snapshot_seq() < state.last_seq) return false;
+  if (snapshot.snapshot_seq() < state.last_seq) return false;
+  OrderBookView next;
+  next.ApplySnapshot(snapshot);
+  if (!Verified(next, snapshot)) {
+    if (mismatch) *mismatch = true;
+    return false;
+  }
   state.has_seq = true;
   state.resync_inflight = false;
   state.last_seq = snapshot.snapshot_seq();
   if (state.depth == 0) {
     state.depth = static_cast<uint32_t>(std::max(snapshot.bids_size(), snapshot.asks_size()));
   }
-  state.book.ApplySnapshot(snapshot);
+  state.book = std::move(next);
   return true;
 }
 
@@ -50,7 +69,7 @@ std::optional<uint64_t> ApplyEngine::LastSeq(const std::string& instrument_id) c
   return it->second.last_seq;
 }
 
-ApplyResult ApplyEngine::OnIncremental(const mdd::Incremental& incremental) {
+ApplyResult ApplyEngine::OnIncremental(const mdd::Incremental& incremental, bool allow_conflation) {
   std::lock_guard<std::mutex> lock(mu_);
   ApplyResult result;
 
@@ -82,7 +101,7 @@ ApplyResult ApplyEngine::OnIncremental(const mdd::Incremental& incremental) {
     return result;
   }
 
-  if (!common::Follows(incremental, state.last_seq)) {
+  if (!common::Follows(incremental, state.last_seq, allow_conflation)) {
     result.decision = ApplyDecision::kNeedResync;
     result.reason = "GAP";
     result.expected_prev = state.last_seq;
@@ -99,6 +118,7 @@ ApplyResult ApplyEngine::OnIncremental(const mdd::Incremental& incremental) {
     return result;
   }
 
+  if (!Verified(state.book, incremental)) return Mismatch(state);
   state.last_seq = incremental.seq();
   result.decision = ApplyDecision::kApplied;
   result.reason = "APPLIED";
@@ -106,11 +126,16 @@ ApplyResult ApplyEngine::OnIncremental(const mdd::Incremental& incremental) {
   return result;
 }
 
-ApplyResult ApplyEngine::OnWatermark(const mdd::Watermark& watermark) const {
+ApplyResult ApplyEngine::OnWatermark(const mdd::Watermark& watermark) {
   std::lock_guard<std::mutex> lock(mu_);
   const auto it = states_.find(watermark.instrument_id());
   if (it == states_.end() || !it->second.subscribed || it->second.resync_inflight) return {};
-  const auto& state = it->second;
+  auto& state = it->second;
+  if (state.has_seq && watermark.seq() == state.last_seq) {
+    if (!Verified(state.book, watermark)) return Mismatch(state);
+    if (watermark.has_book_crc32c())
+      return {ApplyDecision::kApplied, "VERIFIED", state.last_seq, 0, state.last_seq};
+  }
   if (state.has_seq && watermark.seq() <= state.last_seq) return {};
   return {ApplyDecision::kNeedResync, "WATERMARK_GAP", state.last_seq, watermark.seq(), 0};
 }

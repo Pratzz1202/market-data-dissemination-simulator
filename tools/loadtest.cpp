@@ -15,14 +15,17 @@
 #include <ctime>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 #include "client/client_session.h"
 #include "common/config_loader.h"
+#include "common/hdr_histogram.h"
 #include "common/logging.h"
 #include "common/metrics.h"
 #include "common/parse.h"
@@ -42,8 +45,13 @@ struct CliOptions {
   bool measure_fanout = false;
   bool loopback = false;
   uint32_t max_inflight = 0;
+  uint32_t max_ack_delay_ms = 0;
+  bool conflate = false;
   uint32_t depth = 10;
   uint32_t incremental_processing_delay_ms = 0;
+  uint32_t snapshot_processing_delay_ms = 0;
+  uint32_t snapshot_ns_per_level = 0;
+  uint32_t stall_timeout_ms = 0;
   std::vector<std::string> instruments;
 
   std::string inprocess_config;
@@ -91,6 +99,20 @@ struct InProcessHarness {
     service_options.queue_limit_per_instrument = options.queue_limit_per_instrument;
     service_options.drop_every_n = options.drop_every_n;
     service_options.measure_payload = options.measure_fanout;
+    if (options.measure_fanout) {
+      if (instruments->size() != 1 || runtime_config.instruments.size() != 1 ||
+          instruments->front() != runtime_config.instruments.front().instrument_id) {
+        if (error) *error = "--measure_fanout needs exactly one matching source instrument";
+        return false;
+      }
+      service_options.on_generated = [this](const mdd::Incremental& inc) {
+        if (!collecting_source.load(std::memory_order_relaxed)) return;
+        if (inc.server_timestamp_ns() < inc.intended_timestamp_ns())
+          ++source_anomalies;
+        else
+          source_delay.Record(inc.server_timestamp_ns() - inc.intended_timestamp_ns());
+      };
+    }
 
     service = std::make_unique<mdd::server::MarketDataServiceImpl>(runtime_config, options.seed,
                                                                    service_options);
@@ -144,6 +166,11 @@ struct InProcessHarness {
 
   ~InProcessHarness() { Stop(); }
 
+  // Only active for the single-instrument fanout experiment. One producer,
+  // observed after joining simulation threads, counts even discarded updates.
+  std::atomic<bool> collecting_source{false};
+  mdd::common::Histogram source_delay;
+  uint64_t source_anomalies = 0;
   std::unique_ptr<mdd::server::MarketDataServiceImpl> service;
   std::unique_ptr<grpc::Server> server;
   std::shared_ptr<grpc::Channel> channel;
@@ -194,10 +221,20 @@ bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
       if (!next_number(&options->depth)) return false;
     } else if (arg == "--incremental_processing_delay_ms") {
       if (!next_number(&options->incremental_processing_delay_ms)) return false;
+    } else if (arg == "--snapshot_processing_delay_ms") {
+      if (!next_number(&options->snapshot_processing_delay_ms)) return false;
+    } else if (arg == "--snapshot_ns_per_level") {
+      if (!next_number(&options->snapshot_ns_per_level)) return false;
+    } else if (arg == "--stall_timeout_ms") {
+      if (!next_number(&options->stall_timeout_ms)) return false;
     } else if (arg == "--slow_clients") {
       uint32_t n = 0;
       if (!next_number(&n)) return false;
       options->slow_clients = n;
+    } else if (arg == "--conflate") {
+      options->conflate = true;
+    } else if (arg == "--max_ack_delay_ms") {
+      if (!next_number(&options->max_ack_delay_ms)) return false;
     } else if (arg == "--max_inflight") {
       if (!next_number(&options->max_inflight)) return false;
     } else if (arg == "--loopback") {
@@ -239,6 +276,12 @@ bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
       *error = "clients and queue limit must be positive, slow_clients cannot exceed clients";
     return false;
   }
+  if (options->stall_timeout_ms &&
+      (options->stall_timeout_ms <= 250 || options->inprocess_config.empty())) {
+    if (error)
+      *error = "--stall_timeout_ms needs a local source and a threshold above the 250 ms heartbeat";
+    return false;
+  }
   if (options->loopback && options->inprocess_config.empty()) {
     if (error) *error = "--loopback requires --inprocess_config";
     return false;
@@ -277,8 +320,13 @@ void PrintUsage() {
             << "  --duration_sec <n>   measurement window (after warmup)\n"
             << "  --warmup_sec <n>     excluded from all measurements (default 1)\n"
             << "  --depth <n>\n"
+            << "  --snapshot_processing_delay_ms <ms>  fixed extra delay on slow clients\n"
+            << "  --snapshot_ns_per_level <ns>  extra delay per snapshot level on both sides\n"
+            << "  --stall_timeout_ms <ms>  sample local per-symbol progress (0 disables)\n"
             << "  --incremental_processing_delay_ms <ms>\n"
             << "  --slow_clients <n>  delay only the first n clients (default all)\n"
+            << "  --conflate  allow contiguous queue-tail replacement on overflow\n"
+            << "  --max_ack_delay_ms <ms>  batch receipts within a delivery window (default 0)\n"
             << "  --max_inflight <n>  unacknowledged data messages per stream (0 disables)\n"
             << "  --loopback   use localhost TCP for the embedded server\n"
             << "  --measure_fanout    measure book age and delivery windows for one local symbol\n"
@@ -523,11 +571,72 @@ void UpdatePeak(std::atomic<uint64_t>* peak, uint64_t value) {
 // Written by exactly one session read thread while running; main reads only
 // after Stop() joins that thread, so no lock is needed and the measurement
 // path never contends across clients.
+using mdd::common::Histogram;
+
+struct Measurements {
+  Histogram incrementals, snapshots, scheduling, callback, completed, snapshot_apply,
+      incremental_apply;
+  uint64_t merged = 0, folded = 0, anomalies = 0, levels = 0;
+
+  size_t StorageBytes() const {
+    return incrementals.StorageBytes() + snapshots.StorageBytes() + scheduling.StorageBytes() +
+           callback.StorageBytes() + completed.StorageBytes() + snapshot_apply.StorageBytes() +
+           incremental_apply.StorageBytes();
+  }
+
+  void Record(const mdd::client::Timing& t) {
+    (t.snapshot ? snapshot_apply : incremental_apply).Record(t.apply_ns);
+    levels += t.levels;
+    if (t.span > 1) {
+      ++merged;
+      folded += t.span - 1;
+    }
+    if (!t.server_ns || t.applied_ns < t.server_ns) {
+      ++anomalies;
+      return;
+    }
+    (t.snapshot ? snapshots : incrementals).Record(t.applied_ns - t.server_ns);
+    if (t.snapshot) return;
+    callback.Record(t.callback_ns);
+    if (!t.intended_ns) return;
+    if (t.server_ns < t.intended_ns) {
+      ++anomalies;
+      return;
+    }
+    scheduling.Record(t.server_ns - t.intended_ns);
+    if (t.completed_ns < t.applied_ns) {
+      ++anomalies;
+      return;
+    }
+    completed.Record(t.completed_ns - t.intended_ns);
+  }
+  void Merge(const Measurements& m) {
+    incrementals.Merge(m.incrementals);
+    snapshots.Merge(m.snapshots);
+    scheduling.Merge(m.scheduling);
+    callback.Merge(m.callback);
+    completed.Merge(m.completed);
+    snapshot_apply.Merge(m.snapshot_apply);
+    incremental_apply.Merge(m.incremental_apply);
+    merged += m.merged;
+    folded += m.folded;
+    anomalies += m.anomalies;
+    levels += m.levels;
+  }
+};
 struct SessionStats {
   std::vector<mdd::bench::Observation> trace;
-  std::vector<uint64_t> incremental_latencies_ns;
-  std::vector<uint64_t> snapshot_latencies_ns;
+  Measurements timings;
 };
+
+void PrintHistogram(const char* name, const Histogram& h) {
+  std::cout << name << " samples=" << h.Samples();
+  if (h.Samples())
+    std::cout << " p50=" << h.Quantile(500) << " p99=" << h.Quantile(990)
+              << " p999=" << h.Quantile(999) << " min=" << h.Min() << " max=" << h.Max()
+              << " overflow_samples=" << h.Overflow();
+  std::cout << "\n";
+}
 
 void PrintLatency(const char* name, std::vector<uint64_t>* values) {
   const auto s = Summarize(values);
@@ -566,6 +675,10 @@ int main(int argc, char** argv) {
       std::cerr << "error: " << parse_error << "\n";
     }
     PrintUsage();
+    return 1;
+  }
+  if (options.max_ack_delay_ms && !options.max_inflight) {
+    std::cerr << "--max_ack_delay_ms requires positive --max_inflight\n";
     return 1;
   }
   if (options.help) {
@@ -611,6 +724,7 @@ int main(int argc, char** argv) {
   std::atomic<uint64_t> peak_connected{0};
 
   std::vector<SessionStats> session_stats(options.clients);
+  const auto histogram_bytes = session_stats.front().timings.StorageBytes();
   std::vector<std::unique_ptr<mdd::client::ClientSession>> sessions;
   sessions.reserve(options.clients);
 
@@ -621,8 +735,13 @@ int main(int argc, char** argv) {
     client_options.auto_reconnect = true;
     client_options.reconnect_delay_ms = 500;
     client_options.verbose = options.verbose_logs;
-    if (i < options.slow_clients.value_or(options.clients))
+    client_options.conflate = options.conflate;
+    client_options.max_ack_delay_ms = options.max_ack_delay_ms;
+    if (i < options.slow_clients.value_or(options.clients)) {
       client_options.incremental_processing_delay_ms = options.incremental_processing_delay_ms;
+      client_options.snapshot_processing_delay_ms = options.snapshot_processing_delay_ms;
+      client_options.snapshot_ns_per_level = options.snapshot_ns_per_level;
+    }
     if (inprocess.channel != nullptr) {
       client_options.channel_override = inprocess.channel;
       client_options.target = "inprocess";
@@ -655,23 +774,13 @@ int main(int argc, char** argv) {
       connected.fetch_sub(1);
       if (options.measure_fanout) stats->trace.push_back({mdd::common::NowNs(), 0, 0});
     };
-    if (options.measure_fanout) {
-      callbacks.on_incremental_msg = [stats](const mdd::Incremental& msg) {
-        stats->trace.push_back({mdd::common::NowNs(), msg.server_timestamp_ns(), msg.seq()});
-      };
-      callbacks.on_snapshot = [stats](const mdd::Snapshot& msg) {
-        stats->trace.push_back({mdd::common::NowNs(), msg.server_timestamp_ns(), 0});
-      };
-    }
-    callbacks.on_incremental_latency_ns = [&collecting, stats](uint64_t ns) {
-      if (collecting.load(std::memory_order_relaxed)) {
-        stats->incremental_latencies_ns.push_back(ns);
-      }
-    };
-    callbacks.on_snapshot_latency_ns = [&collecting, stats](uint64_t ns) {
-      if (collecting.load(std::memory_order_relaxed)) {
-        stats->snapshot_latencies_ns.push_back(ns);
-      }
+    callbacks.on_timing = [&collecting, stats,
+                           trace = options.measure_fanout](const mdd::client::Timing& t) {
+      // Snapshots and conflated batches refresh state but never count as
+      // receiving every original event in the batch.
+      if (trace)
+        stats->trace.push_back({t.applied_ns, t.server_ns, t.snapshot || t.span > 1 ? 0 : t.seq});
+      if (collecting.load(std::memory_order_relaxed)) stats->timings.Record(t);
     };
     session->SetCallbacks(std::move(callbacks));
 
@@ -714,15 +823,44 @@ int main(int argc, char** argv) {
   const auto snapshots_before = payload ? payload->snapshots.load() : 0;
   const auto other_before = payload ? payload->other.load() : 0;
   const auto cpu_before = std::clock();
+  auto receipts = [&]() {
+    uint64_t count = 0;
+    for (const auto& session : sessions) count += session->ReceiptsWritten();
+    return count;
+  };
+  const auto receipts_before = receipts();
   const auto initial_seq = source_seq();
   const auto begin_ns = mdd::common::NowNs();
+  inprocess.collecting_source.store(true);
   collecting.store(true);
   const auto start = std::chrono::steady_clock::now();
-  std::this_thread::sleep_for(std::chrono::seconds(options.duration_sec));
+  const auto deadline = start + std::chrono::seconds(options.duration_sec);
+  std::map<std::string_view, uint64_t> observations;
+  if (options.stall_timeout_ms) {
+    while (std::chrono::steady_clock::now() < deadline) {
+      for (const auto& session : sessions) {
+        for (const auto& id : options.instruments) {
+          const auto reader = session->Progress(id);
+          if (!reader.last_rx_ns) {
+            ++observations["UNKNOWN"];
+            continue;
+          }
+          const auto status = inprocess.service->Inspect(reader.client_id, id, reader.last_rx_ns,
+                                                         reader.callback_since_ns);
+          ++observations[status.Diagnose(uint64_t{options.stall_timeout_ms} * 1'000'000)];
+        }
+      }
+      std::this_thread::sleep_until(
+          std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(50)));
+    }
+  } else
+    std::this_thread::sleep_until(deadline);
   const auto end = std::chrono::steady_clock::now();
   collecting.store(false);
+  inprocess.collecting_source.store(false);
   const auto end_ns = mdd::common::NowNs();
   const auto final_seq = source_seq();
+  const auto receipts_written = receipts() - receipts_before;
   const auto cpu_after = std::clock();
   const auto interface_after = loopback_bytes();
   const auto snapshot_bytes = payload ? payload->snapshots.load() - snapshots_before : 0;
@@ -751,15 +889,17 @@ int main(int argc, char** argv) {
   const double throughput =
       elapsed_sec > 0.0 ? static_cast<double>(total_incrementals) / elapsed_sec : 0.0;
 
-  std::vector<uint64_t> incremental_latencies;
-  std::vector<uint64_t> snapshot_latencies;
-  for (auto& stats : session_stats) {
-    incremental_latencies.insert(incremental_latencies.end(),
-                                 stats.incremental_latencies_ns.begin(),
-                                 stats.incremental_latencies_ns.end());
-    snapshot_latencies.insert(snapshot_latencies.end(), stats.snapshot_latencies_ns.begin(),
-                              stats.snapshot_latencies_ns.end());
+  Measurements total;
+  for (const auto& stats : session_stats) {
+    if (stats.timings.StorageBytes() != histogram_bytes) {
+      std::cerr << "latency storage changed during measurement\n";
+      return 2;
+    }
+    total.Merge(stats.timings);
   }
+  std::cout << "latency_storage bytes_per_client=" << histogram_bytes << "\n";
+  for (const auto& [state, count] : observations)
+    std::cout << "liveness state=" << state << " samples=" << count << "\n";
   std::cout << "=== mdd_loadtest summary ===\n";
   const char* mode = options.loopback ? "loopback" : (inprocess.service ? "inprocess" : "remote");
   std::cout << "mode=" << mode << " max_inflight=" << options.max_inflight
@@ -767,15 +907,29 @@ int main(int argc, char** argv) {
             << " clients=" << options.clients << " instruments=" << options.instruments.size()
             << " depth=" << options.depth << " warmup_sec=" << options.warmup_sec
             << " duration_sec=" << options.duration_sec << " slow_clients="
-            << (options.incremental_processing_delay_ms
+            << (options.incremental_processing_delay_ms || options.snapshot_processing_delay_ms ||
+                        options.snapshot_ns_per_level
                     ? options.slow_clients.value_or(options.clients)
                     : 0)
+            << " snapshot_processing_delay_ms=" << options.snapshot_processing_delay_ms
+            << " snapshot_ns_per_level=" << options.snapshot_ns_per_level
+            << " max_ack_delay_ms=" << options.max_ack_delay_ms << " conflate=" << options.conflate
             << " incremental_processing_delay_ms=" << options.incremental_processing_delay_ms
             << "\n";
   std::cout << "delivered_incrementals_per_sec=" << throughput
             << "  (sum across all clients; per-client rate = this / clients)\n";
-  PrintLatency("incremental_latency_ns", &incremental_latencies);
-  PrintLatency("snapshot_latency_ns", &snapshot_latencies);
+  PrintHistogram("incremental_latency_ns", total.incrementals);
+  PrintHistogram("snapshot_latency_ns", total.snapshots);
+  PrintHistogram("applied_scheduling_delay_ns", total.scheduling);
+  if (options.measure_fanout) PrintHistogram("source_scheduling_delay_ns", inprocess.source_delay);
+  PrintHistogram("callback_ns", total.callback);
+  PrintHistogram("scheduled_to_completed_ns", total.completed);
+  PrintHistogram("snapshot_apply_ns", total.snapshot_apply);
+  PrintHistogram("incremental_apply_ns", total.incremental_apply);
+  std::cout << "recovery receipts=" << receipts_written << " conflated_frames=" << total.merged
+            << " folded_events=" << total.folded
+            << " clock_anomalies=" << (total.anomalies + inprocess.source_anomalies)
+            << " snapshot_levels=" << total.levels << "\n";
   if (options.measure_fanout) {
     if (cpu_before == static_cast<std::clock_t>(-1) || cpu_after < cpu_before) {
       std::cerr << "invalid process CPU time\n";

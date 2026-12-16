@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -12,6 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/progress.h"
 #include "common/recording.h"
 #include "mdd.grpc.pb.h"
 #include "server/instrument_config.h"
@@ -27,6 +29,8 @@ struct ServiceOptions {
   uint32_t drop_every_n = 0;
   std::string record_path;
   bool measure_payload = false;
+  // Called on each producer thread before simulated loss or queue replacement.
+  std::function<void(const mdd::Incremental&)> on_generated;
 };
 
 class MarketDataServiceImpl final : public mdd::MarketDataService::Service {
@@ -36,6 +40,9 @@ class MarketDataServiceImpl final : public mdd::MarketDataService::Service {
 
   void StartSimulation();
   bool StopSimulation();
+  std::string ProgressMetrics() const;
+  common::Progress Inspect(const std::string& client, const std::string& id, uint64_t last_rx,
+                           uint64_t callback_since) const;
   const PayloadCounters& Payload() const { return payload_; }
   uint64_t CurrentSeq(const std::string& id) const { return simulator_.CurrentSeq(id); }
 
@@ -43,7 +50,7 @@ class MarketDataServiceImpl final : public mdd::MarketDataService::Service {
                       grpc::ServerReaderWriter<mdd::ServerMsg, mdd::ClientMsg>* stream) override;
 
  private:
-  void RunInstrumentLoop(const std::string& instrument_id);
+  void RunInstrumentLoop(const InstrumentRuntimeConfig& cfg);
   void HandleSubscribe(const std::string& client_id, const mdd::Subscribe& subscribe);
   void HandleUnsubscribe(const std::string& client_id, const mdd::Unsubscribe& unsubscribe);
   void HandleResync(const std::string& client_id, const mdd::ResyncRequest& resync_request);
@@ -64,6 +71,7 @@ class MarketDataServiceImpl final : public mdd::MarketDataService::Service {
   // the queue and the client immediately gap-detects at S+2.
   std::unordered_map<std::string, std::mutex> publish_mu_;
 
+  std::unordered_map<std::string, std::atomic<uint64_t>> last_tick_;
   std::atomic<bool> running_{false};
   std::vector<std::thread> simulator_threads_;
   std::atomic<uint64_t> client_counter_{0};

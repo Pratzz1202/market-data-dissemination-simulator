@@ -23,6 +23,7 @@ class OrderBookView {
   std::vector<PriceSize> TopBids(size_t depth) const;
   std::vector<PriceSize> TopAsks(size_t depth) const;
 
+  uint32_t Checksum(uint32_t depth) const;
   bool IsCrossed() const;
   bool Validate() const;
 

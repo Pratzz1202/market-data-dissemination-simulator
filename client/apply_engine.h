@@ -36,11 +36,11 @@ class ApplyEngine {
   void SetSubscribed(const std::string& instrument_id, uint32_t depth);
   void OnUnsubscribed(const std::string& instrument_id);
 
-  bool OnSnapshot(const mdd::Snapshot& snapshot);
+  bool OnSnapshot(const mdd::Snapshot& snapshot, bool* mismatch = nullptr);
   std::optional<uint64_t> LastSeq(const std::string& instrument_id) const;
-  ApplyResult OnIncremental(const mdd::Incremental& incremental);
+  ApplyResult OnIncremental(const mdd::Incremental& incremental, bool allow_conflation = false);
 
-  ApplyResult OnWatermark(const mdd::Watermark& watermark) const;
+  ApplyResult OnWatermark(const mdd::Watermark& watermark);
   void OnDisconnect();
   bool BeginResync(const std::string& instrument_id);
   void EndResync(const std::string& instrument_id);

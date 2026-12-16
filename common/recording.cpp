@@ -1,8 +1,8 @@
 #include "common/recording.h"
 
-#include <array>
 #include <string_view>
 
+#include "common/crc32c.h"
 #include "common/logging.h"
 
 namespace mdd::common {
@@ -14,22 +14,6 @@ namespace {
 constexpr uint32_t kMaxRecordBytes = 64u * 1024u * 1024u;
 
 constexpr std::string_view kMagic = "MDD2";
-
-// Reflected Castagnoli polynomial. Cover the exact framing and payload bytes.
-uint32_t Extend(uint32_t crc, std::string_view bytes) {
-  static constexpr auto table = [] {
-    std::array<uint32_t, 256> values{};
-    for (uint32_t i = 0; i < values.size(); ++i) {
-      uint32_t x = i;
-      for (int bit = 0; bit < 8; ++bit) x = (x >> 1) ^ ((x & 1) ? 0x82f63b78U : 0U);
-      values[i] = x;
-    }
-    return values;
-  }();
-  crc = ~crc;
-  for (unsigned char byte : bytes) crc = table[(crc ^ byte) & 255U] ^ (crc >> 8);
-  return ~crc;
-}
 
 std::string LittleEndian(uint64_t value, size_t size) {
   std::string bytes(size, '\0');

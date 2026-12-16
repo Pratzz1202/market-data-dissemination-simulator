@@ -52,9 +52,10 @@ across the entire stream. Neither provides a per-instrument deadline.
 [Costa, Codreanu and Ephremides](https://arxiv.org/pdf/1506.08637)
 study replacing waiting status updates with fresher ones. An order book
 delta depends on earlier deltas. Keeping only the last one could silently
-lose an update at a different price. On overflow the publisher instead
+lose an update at a different price. By default on overflow the publisher
 builds a full snapshot immediately, reuses it for affected clients in that
 publish cycle and replaces only their pending data for that instrument.
+An [opt-in conflation policy](protocol.md#conflation-on-overflow) can instead replace a contiguous unsent tail.
 No additional tick is required. A message already in a gRPC write cannot
 be recalled.
 
@@ -94,7 +95,7 @@ delivery and recovery path. Both instances share the same generator.
 | Measurement | Counted when |
 | --- | --- |
 | Simulated loss | A generated incremental is withheld from one subscribed client |
-| Backpressure drop | An incoming incremental finds a full queue |
+| Backpressure drop | An incoming incremental requires a reset after the queue refuses it |
 | Superseded | A snapshot removes an earlier queued incremental |
 | Resync served | A requested replacement snapshot enters a client queue |
 | Applied | A client validates and commits a message to its local book |

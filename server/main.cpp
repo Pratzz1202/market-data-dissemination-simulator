@@ -185,8 +185,9 @@ int main(int argc, char** argv) {
   std::signal(SIGINT, HandleSignal);
   std::signal(SIGTERM, HandleSignal);
 
-  mdd::server::HealthHttpServer health_server(
-      [] { return mdd::common::GlobalMetrics().ToPrometheusText(); });
+  mdd::server::HealthHttpServer health_server([&service] {
+    return mdd::common::GlobalMetrics().ToPrometheusText() + service.ProgressMetrics();
+  });
   if (options.health_port > 0) {
     std::string health_error;
     if (!health_server.Start(options.health_port, &health_error)) {

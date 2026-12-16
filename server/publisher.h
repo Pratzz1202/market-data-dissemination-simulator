@@ -34,7 +34,16 @@ class ClientConnection {
   const std::string& ClientId() const;
 
   // A watermark never displaces data or consumes an incremental slot.
-  bool Enqueue(const std::string& instrument_id, const mdd::ServerMsg& msg);
+  using Checkpoint = std::function<const mdd::Watermark*()>;
+  bool Enqueue(const std::string& instrument_id, const mdd::ServerMsg& msg,
+               const Checkpoint& checkpoint = {});
+  void EnableConflation();
+  struct Progress {
+    uint64_t pending = 0;
+    bool full = false;
+    uint64_t writing_since_ns = 0;
+  };
+  Progress Inspect(const std::string& id) const;
 
   // Replaces everything pending for the instrument with the given message
   // (reset-snapshot semantics: queued incrementals are stale once a newer
@@ -63,12 +72,16 @@ class ClientConnection {
   mutable std::mutex mu_;
   std::condition_variable cv_;
   bool closed_ = false;
+  bool conflate_ = false;
+  std::atomic<uint64_t> writing_since_{0};
   uint32_t window_ = 0;
   uint64_t sent_ = 0;
   uint64_t consumed_ = 0;
 
   struct Pending {
     uint64_t generation = 0;
+    size_t budget = 0;
+    uint64_t tail_seq = 0;
     std::deque<mdd::ServerMsg> messages;
   };
   std::unordered_map<std::string, Pending> queues_;
@@ -98,7 +111,12 @@ class Publisher {
   bool SendErrorToClient(const std::string& client_id, const std::string& instrument_id,
                          const std::string& code, const std::string& message);
 
-  void PublishWatermark(const std::string& instrument_id, uint64_t seq);
+  void PublishWatermark(const mdd::Watermark& watermark);
+  void SetCheckpointProvider(std::function<mdd::Watermark(const std::string&)> provider) {
+    checkpoint_ = std::move(provider);
+  }
+  ClientConnection::Progress Inspect(const std::string& client, const std::string& id) const;
+  std::string FlowMetrics() const;
   void PublishIncremental(const mdd::Incremental& incremental);
   void PublishSnapshotToSubscribers(const std::string& instrument_id,
                                     const mdd::Snapshot& snapshot);
@@ -110,6 +128,7 @@ class Publisher {
   mutable std::mutex mu_;
   std::unordered_map<std::string, std::shared_ptr<ClientConnection>> clients_;
   SnapshotProvider snapshot_provider_;
+  std::function<mdd::Watermark(const std::string&)> checkpoint_;
 };
 
 }  // namespace mdd::server

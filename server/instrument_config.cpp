@@ -24,8 +24,13 @@ RuntimeConfig BuildRuntimeConfig(const mdd::InstrumentsConfig& config) {
     cfg.base_price = instrument.base_price();
     cfg.levels_per_side = instrument.levels_per_side() == 0 ? instrument.publish_depth() * 2
                                                             : instrument.levels_per_side();
-    cfg.updates_per_sec = instrument.updates_per_sec() == 0 ? runtime.default_updates_per_sec
-                                                            : instrument.updates_per_sec();
+    cfg.updates_per_sec = instrument.has_updates_per_sec() ? instrument.updates_per_sec()
+                                                           : runtime.default_updates_per_sec;
+    cfg.burst_multiplier = instrument.has_burst_multiplier() ? instrument.burst_multiplier() : 1;
+    cfg.burst_period_ms = instrument.burst_period_ms();
+    cfg.burst_duty_ppm = instrument.burst_duty_ppm();
+    cfg.checksum_every_n = instrument.checksum_every_n();
+    cfg.checksum_depth = instrument.checksum_depth();
     cfg.volatility = instrument.has_volatility() ? instrument.volatility() : 0.05;
     runtime.instruments.push_back(cfg);
   }

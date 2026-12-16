@@ -2,9 +2,14 @@
 
 #include <algorithm>
 
+#include "common/crc32c.h"
 #include "common/feed_validation.h"
 
 namespace mdd::client {
+
+uint32_t OrderBookView::Checksum(uint32_t depth) const {
+  return common::BookChecksum(bids_, asks_, depth);
+}
 
 void OrderBookView::Clear() {
   bids_.clear();

@@ -23,13 +23,15 @@ class Simulator {
   uint32_t UpdatesPerSec(const std::string& instrument_id) const;
   uint64_t CurrentSeq(const std::string& instrument_id) const;
 
-  mdd::Incremental GenerateIncremental(const std::string& instrument_id);
+  mdd::Incremental GenerateIncremental(const std::string& instrument_id,
+                                       uint64_t due_steady_ns = 0);
 
   // depth_override == 0 publishes the full book. Protocol snapshots must
   // cover every level the incremental stream can touch: a truncated snapshot
   // plus full-book incrementals silently desyncs clients the moment a remove
   // uncovers a level the snapshot never carried (sequence numbers stay valid,
   // so no resync ever fires). Non-zero depth is for display/tooling only.
+  mdd::Watermark BuildWatermark(const std::string& instrument_id) const;
   mdd::Snapshot BuildSnapshot(const std::string& instrument_id, uint32_t depth_override = 0,
                               bool is_reset = false, const std::string& reason = "") const;
 

@@ -37,7 +37,7 @@ jobs:
       - name: clang-tidy check
         run: |
           clang-tidy -p build --quiet \
-            server/*.cpp client/*.cpp common/*.cpp tools/*.cpp
+            server/*.cpp client/*.cpp common/*.cpp tools/*.cpp tests/*.cpp
 
       - name: Test
         run: ctest --test-dir build --output-on-failure
@@ -49,6 +49,18 @@ jobs:
             --clients 2 --duration_sec 2 --drop_every_n 1 --measure_fanout > blackout.txt
           grep -E '^client_counters delivered=0 resyncs=[1-9][0-9]* errors=0 ' blackout.txt
           grep -E '^fanout generated=[1-9][0-9]* complete=0 partial=0 unseen=[1-9]' blackout.txt
+
+      - name: Recovery policy smoke
+        run: |
+          ./build/mdd_loadtest --inprocess_config docs/bench_configs/burst_checked.json \
+            --clients 2 --duration_sec 2 --slow_clients 1 --incremental_processing_delay_ms 5 \
+            --measure_fanout --max_inflight 4 --conflate --max_ack_delay_ms 5 \
+            --queue_limit_per_instrument 4 > policies.txt
+          grep -E '^recovery receipts=[1-9].* conflated_frames=[1-9]' policies.txt
+          grep -E '^client_counters .* errors=0 ' policies.txt
+          python3 tools/cost_study.py --duration 1 --repeats 1 --windows 1 \
+            --depths 40 --multipliers 5 > costs.csv
+          test "$(wc -l < costs.csv)" -eq 4
 
       - name: TCP loopback smoke
         run: |

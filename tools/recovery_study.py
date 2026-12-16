@@ -18,17 +18,18 @@ CASES = [
 ]
 
 
-def trial(binary, case, run, transport, window=0):
+def trial(binary, case, run, transport, window=0, *, config=None, duration=3,
+          flags=(), detail=False):
     name, limit, drop, delay = case
-    cmd = [binary, "--inprocess_config", ROOT / "docs/bench_configs/fanout_1x100_1k.json",
-           "--measure_fanout", "--clients", "4", "--warmup_sec", "1", "--duration_sec", "3",
+    cmd = [binary, "--inprocess_config", config or ROOT / "docs/bench_configs/fanout_1x100_1k.json",
+           "--measure_fanout", "--clients", "4", "--warmup_sec", "1", "--duration_sec", str(duration),
            "--queue_limit_per_instrument", str(limit), "--drop_every_n", str(drop),
            "--incremental_processing_delay_ms", str(delay), "--slow_clients", "1" if delay else "0"]
     if window:
         cmd.extend(["--max_inflight", str(window)])
     if transport == "loopback":
         cmd.append("--loopback")
-    output = subprocess.check_output(cmd, text=True, timeout=30)
+    output = subprocess.check_output([*cmd, *flags], text=True, timeout=duration + 30)
     fields = {}
     ages = []
     for line in output.splitlines():
@@ -54,13 +55,21 @@ def trial(binary, case, run, transport, window=0):
         raise ValueError(f"inconsistent {name} trial\n{output}")
     if name == "blackout" and (int(counters["delivered"]) or not int(counters["resyncs"])):
         raise ValueError("blackout did not exercise recovery")
-    return dict(run=run, case=name, transport=transport, max_inflight=window, queue=limit, drop_every_n=drop,
+    row = dict(run=run, case=name, transport=transport, max_inflight=window, queue=limit, drop_every_n=drop,
                 client0_delay_ms=delay, wall_ms=resources["wall_ms"], cpu_ms=resources["cpu_ms"],
                 payload_bytes=resources["payload_bytes"], snapshot_bytes=resources["snapshot_bytes"],
                 loopback_tx_bytes=resources.get("loopback_tx_bytes", ""),
                 **coverage, client0_age_ns=ages[0], other_median_age_ns=statistics.median(ages[1:]),
                 window_p99_ns=width.get("p99", ""), snapshot_samples=fields["snapshot_latency_ns"]["samples"],
                 **counters, **server)
+    if detail:
+        row.update(fields["recovery"])
+        for metric in ("source_scheduling_delay_ns", "applied_scheduling_delay_ns", "incremental_latency_ns",
+                       "snapshot_latency_ns", "callback_ns",
+                       "scheduled_to_completed_ns", "snapshot_apply_ns", "incremental_apply_ns"):
+            for key in ("samples", "p50", "p99", "max", "overflow_samples"):
+                row[f"{metric}_{key}"] = fields[metric].get(key, "")
+    return row
 
 
 def main():

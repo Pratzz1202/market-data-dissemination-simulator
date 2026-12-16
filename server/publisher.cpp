@@ -2,11 +2,14 @@
 
 #include <algorithm>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
 #include "common/logging.h"
 #include "common/metrics.h"
+#include "common/progress.h"
+#include "server/conflation.h"
 
 namespace mdd::server {
 
@@ -23,15 +26,62 @@ ClientConnection::ClientConnection(const std::string& client_id,
 
 const std::string& ClientConnection::ClientId() const { return client_id_; }
 
-bool ClientConnection::Enqueue(const std::string& instrument_id, const mdd::ServerMsg& msg) {
+void ClientConnection::EnableConflation() {
+  std::lock_guard lock(mu_);
+  conflate_ = true;
+}
+ClientConnection::Progress ClientConnection::Inspect(const std::string& id) const {
+  std::lock_guard lock(mu_);
+  auto it = queues_.find(id);
+  return {it == queues_.end() ? 0 : it->second.messages.size(),
+          window_ && sent_ - consumed_ >= window_, writing_since_.load()};
+}
+
+ClientConnection::Progress Publisher::Inspect(const std::string& client,
+                                              const std::string& id) const {
+  const auto connection = GetClient(client);
+  return connection ? connection->Inspect(id) : ClientConnection::Progress{};
+}
+
+std::string Publisher::FlowMetrics() const {
+  std::lock_guard lock(mu_);
+  std::ostringstream out;
+  for (const auto& [id, client] : clients_) {
+    const auto progress = client->Inspect("");
+    out << "mdd_delivery_window_full{client_id=\"" << id << "\"} " << progress.full << "\n"
+        << "mdd_write_seconds{client_id=\"" << id << "\"} "
+        << static_cast<double>(common::ElapsedNs(progress.writing_since_ns)) / 1e9 << "\n";
+  }
+  return out.str();
+}
+
+bool ClientConnection::Enqueue(const std::string& instrument_id, const mdd::ServerMsg& msg,
+                               const Checkpoint& checkpoint) {
   std::lock_guard<std::mutex> lock(mu_);
   if (closed_) return false;
 
-  auto& queue = queues_[instrument_id].messages;
+  auto& pending = queues_[instrument_id];
+  auto& queue = pending.messages;
   if (msg.has_watermark() && !queue.empty()) return true;
   if (msg.has_incremental()) {
+    const auto& inc = msg.incremental();
+    if (msg.generation() && msg.generation() != pending.generation) return false;
+    if (conflate_ && pending.generation) {
+      if (inc.instrument_id() != instrument_id || !common::Follows(inc, pending.tail_seq))
+        return false;
+      if (queue.size() >= per_instrument_queue_limit_ && !queue.empty() &&
+          queue.back().has_incremental()) {
+        auto& tail = *queue.back().mutable_incremental();
+        const auto* end =
+            tail.has_book_crc32c() && !inc.has_book_crc32c() && checkpoint ? checkpoint() : nullptr;
+        if (!MergeTail(tail, inc, pending.budget, end)) return false;
+        pending.tail_seq = inc.seq();
+        return true;
+      }
+    }
     if (!queue.empty() && queue.back().has_watermark()) {
       queue.back() = msg;
+      pending.tail_seq = inc.seq();
       return true;
     }
     if (queue.size() >= per_instrument_queue_limit_) return false;
@@ -52,6 +102,7 @@ bool ClientConnection::Enqueue(const std::string& instrument_id, const mdd::Serv
   }
   if (queue.empty()) ready_.push_back(instrument_id);
   queue.push_back(msg);
+  if (msg.has_incremental()) pending.tail_seq = msg.incremental().seq();
   cv_.notify_one();
   return true;
 }
@@ -61,6 +112,11 @@ bool ClientConnection::EnqueueReset(const std::string& instrument_id, const mdd:
   if (closed_) return false;
   auto& pending = queues_[instrument_id];
   if (msg.generation() != 0) pending.generation = msg.generation();
+  if (msg.has_snapshot()) {
+    pending.tail_seq = msg.snapshot().snapshot_seq();
+    pending.budget =
+        (static_cast<size_t>(msg.snapshot().bids_size()) + msg.snapshot().asks_size()) / 2;
+  }
   auto& queue = pending.messages;
   if (queue.empty()) ready_.push_back(instrument_id);
   const auto replaced = std::count_if(queue.begin(), queue.end(),
@@ -127,7 +183,10 @@ uint64_t ClientConnection::TotalPending() const {
 void ClientConnection::WriteLoop(PayloadCounters* counters) {
   mdd::ServerMsg msg;
   while (PopNext(&msg)) {
-    if (!stream_->Write(msg)) {
+    writing_since_.store(common::MonotonicNs());
+    const bool ok = stream_->Write(msg);
+    writing_since_.store(0);
+    if (!ok) {
       Close();
       return;
     }
@@ -226,10 +285,10 @@ bool Publisher::SendErrorToClient(const std::string& client_id, const std::strin
   return SendControl(client_id, msg);
 }
 
-void Publisher::PublishWatermark(const std::string& instrument_id, uint64_t seq) {
+void Publisher::PublishWatermark(const mdd::Watermark& watermark) {
   mdd::ServerMsg msg;
-  msg.mutable_watermark()->set_instrument_id(instrument_id);
-  msg.mutable_watermark()->set_seq(seq);
+  *msg.mutable_watermark() = watermark;
+  const auto& instrument_id = watermark.instrument_id();
   for (const auto& id : subscriptions_->SubscribersFor(instrument_id)) {
     if (auto client = GetClient(id)) client->Enqueue(instrument_id, msg);
   }
@@ -259,8 +318,16 @@ void Publisher::PublishIncremental(const mdd::Incremental& incremental) {
   mdd::ServerMsg msg;
   *msg.mutable_incremental() = incremental;
   const auto& id = incremental.instrument_id();
+  // The instrument publish lock holds the source at this sequence.
+  // Compute at most one extra end-of-batch CRC across all subscribers.
+  std::optional<mdd::Watermark> end_state;
+  const ClientConnection::Checkpoint checkpoint = [&]() -> const mdd::Watermark* {
+    if (!checkpoint_) return nullptr;
+    if (!end_state) end_state = checkpoint_(id);
+    return &*end_state;
+  };
   for (const auto& [client_id, client] : targets) {
-    if (client->Enqueue(id, msg)) {
+    if (client->Enqueue(id, msg, checkpoint)) {
       common::GlobalMetrics().IncrementIncrementals();
       continue;
     }

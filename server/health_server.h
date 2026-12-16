@@ -217,7 +217,7 @@ class HealthHttpServer {
     const std::string_view method = line.substr(0, first_space);
     std::string_view target = line.substr(first_space + 1, second_space - first_space - 1);
     const std::string_view version = line.substr(second_space + 1);
-    if (version.rfind("HTTP/", 0) != 0 || version.find(' ') != std::string_view::npos) {
+    if (version != "HTTP/1.0" && version != "HTTP/1.1") {
       WriteResponse(fd, 400, "Bad Request", "bad request\n");
       return;
     }

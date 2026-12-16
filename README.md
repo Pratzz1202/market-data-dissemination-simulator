@@ -53,6 +53,13 @@ Set `--max_inflight 0` for the control. Remove `--loopback` to use
 in-process gRPC. Run `python3 tools/recovery_study.py --transport
 loopback --windows > build/windows.csv` to repeat the full TCP sweep.
 
+## Measuring recovery costs
+
+Run the [burst and recovery experiments](docs/experiments.md) with configurable
+snapshot work, bounded latency histograms, live CRC32C checks, optional
+queue conflation and cumulative receipts. The historical table above uses
+the earlier generator and delays only incremental messages.
+
 ## What happens if the last update goes missing?
 
 ```sh
@@ -99,3 +106,5 @@ The experiments use in-process gRPC or TCP loopback with application-level
 loss injection.
 They establish no latency bound for a network or a live exchange.
 The example uses insecure local transport.
+
+[Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)

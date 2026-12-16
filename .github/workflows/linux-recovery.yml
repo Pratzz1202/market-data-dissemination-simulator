@@ -1,0 +1,48 @@
+name: Linux recovery sweep
+on:
+  workflow_dispatch:
+  push:
+    branches: [study/recovery-costs]
+    paths:
+      - '.github/workflows/linux-recovery.yml'
+      - 'tools/linux_recovery.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        queue: [1, 4]
+        window: [1, 4]
+        cost: [incremental_only, linear, equal]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 ninja-build pkg-config \
+            protobuf-compiler protobuf-compiler-grpc libprotobuf-dev libgrpc++-dev
+          if ! sudo modprobe sch_netem; then
+            sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          fi
+      - name: Build release
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target mdd_loadtest -j 2
+      - name: Run matched trials in isolated loopback
+        run: bash tools/linux_recovery.sh ${{ matrix.queue }} ${{ matrix.window }} ${{ matrix.cost }} results
+      - name: Preserve raw observations
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: recovery-q${{ matrix.queue }}-w${{ matrix.window }}-${{ matrix.cost }}
+          path: results/
+          if-no-files-found: error
