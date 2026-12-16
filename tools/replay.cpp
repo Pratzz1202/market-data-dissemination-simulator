@@ -168,6 +168,9 @@ int main(int argc, char** argv) {
     }
   }
 
+  // Container integrity and replay workload validity are intentionally distinct:
+  // a cleanly closed zero-event MDD2 recording verifies at the container layer,
+  // while mdd_replay requires at least one recorded market event to replay.
   if (reader.Failed() || total_events == 0) {
     std::cerr << "error: empty, corrupt or truncated recording after " << total_events
               << " complete events\n";

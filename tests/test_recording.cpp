@@ -20,19 +20,44 @@ struct ScopedTempFile {
 };
 
 int TestEmptyAndHeaderOnlyRecordingsFail() {
-  const ScopedTempFile empty("mdd_empty_" + mdd::common::ToString(mdd::common::NowNs()) +
-                             ".record");
+  const auto suffix = mdd::common::ToString(mdd::common::NowNs()) + ".record";
+  mdd::common::RecordReader reader;
+
+  // 0-byte empty file is treated as a truncated legacy recording and fails.
+  const ScopedTempFile empty("mdd_empty_" + suffix);
   {
     std::ofstream out(empty.path, std::ios::binary);
   }
-  mdd::common::RecordReader reader;
   CHECK(reader.Open(empty.path, nullptr));
   CHECK(!reader.Next().has_value());
   CHECK(reader.Failed());
   CHECK(!reader.Verified());
 
-  const ScopedTempFile valid_empty("mdd_valid_empty_" +
-                                   mdd::common::ToString(mdd::common::NowNs()) + ".record");
+  // Sub-header (< 4 bytes) truncated recording fails.
+  const ScopedTempFile sub_header("mdd_subheader_" + suffix);
+  {
+    std::ofstream out(sub_header.path, std::ios::binary);
+    out.write("MD", 2);
+  }
+  CHECK(reader.Open(sub_header.path, nullptr));
+  CHECK(!reader.Next().has_value());
+  CHECK(reader.Failed());
+  CHECK(!reader.Verified());
+
+  // 4-byte "MDD2" header-only recording missing its 16-byte footer fails.
+  const ScopedTempFile header_only("mdd_header_only_" + suffix);
+  {
+    std::ofstream out(header_only.path, std::ios::binary);
+    out.write("MDD2", 4);
+  }
+  CHECK(reader.Open(header_only.path, nullptr));
+  CHECK(!reader.Next().has_value());
+  CHECK(reader.Failed());
+  CHECK(!reader.Verified());
+
+  // Cleanly closed zero-event MDD2 container passes footer integrity verification
+  // (mdd_replay separately rejects zero-event workloads).
+  const ScopedTempFile valid_empty("mdd_valid_empty_" + suffix);
   mdd::common::Recorder recorder;
   CHECK(recorder.Open(valid_empty.path, nullptr));
   CHECK(recorder.Close());

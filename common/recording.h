@@ -34,6 +34,11 @@ class Recorder {
   bool failed_ = false;
 };
 
+// Reads MDD2 (CRC32C + footer verified) or legacy length-prefixed recordings.
+// Note container vs. workload semantics: a closed zero-event MDD2 file has a
+// valid header + footer so Verified() is true and Failed() is false, whereas
+// 0-byte, sub-header, or header-only MDD2 files mark Failed() = true.
+// Callers such as mdd_replay separately reject zero-event workloads.
 class RecordReader {
  public:
   bool Open(const std::string& path, std::string* error);
