@@ -96,13 +96,14 @@ client-specific envelope, so this change leaves MDD2 unchanged.
 
 ## Client exit status
 
-With --no_reconnect the first server hello has a separate two-second
-deadline (--connect_timeout_ms). Disabling the idle watchdog does not
-disable this initial deadline. The CLI exits with status 2 on connection failure or
+With `--no_reconnect` the first server hello has a separate two-second
+deadline (`--connect_timeout_ms`), independent of the idle watchdog.
+The CLI exits with status 2 on connection failure or
 unexpected stream termination. Ending a run before the first server hello
 also returns 2 in this mode. An intentional stop after a successful
 handshake exits normally. Retryable connection failures retain automatic
-reconnection in the default mode.
+reconnection in the default mode. An unknown instrument ends a noninteractive
+run with status 2. Interactive users can correct the symbol in the same session.
 
 ## When a stream goes silent
 
@@ -143,12 +144,12 @@ The limit covers all instruments on that stream. A slow handler for one
 symbol can consume capacity that another symbol needs. A peer that
 answers pings but never returns delivery credit can stall data progress.
 
-With a positive window, --max_ack_delay_ms enables cumulative receipts.
+With a positive window, `--max_ack_delay_ms` enables cumulative receipts.
 The writer flushes after half the window (rounded down, minimum one),
 when the first unacknowledged delivery reaches its deadline, or before
 queueing a resync. The default zero delay acknowledges each frame. The
 timer bounds batching time only. A blocked gRPC write can delay a receipt.
-An invalid receipt generates INVALID_RECEIPT without granting credit or
+An invalid receipt generates `INVALID_RECEIPT` without granting credit or
 closing the stream. Cancellation discards pending credits. A new stream
 starts with fresh counters and no active deadline.
 
@@ -174,8 +175,12 @@ at EOF. A partial recording fails verification even at a frame boundary.
 The checksum detects accidental corruption. It provides no authentication
 or guarantee that data survived a power failure.
 
-`mdd_replay --strict` requires a verified footer. It fails on sequence
-gaps, invalid data, inconsistent same-sequence snapshots and invalid final
-levels. Crossed final books are counted separately because the simulator
+`mdd_replay --strict` requires at least one event and a verified footer.
+It rejects sequence gaps, invalid data, inconsistent same-sequence snapshots
+and invalid final levels. It also checks each recorded book CRC against
+the reconstructed levels at the specified depth. The [replay test](../tests/test_replay.py)
+covers a valid footer paired with an incorrect book CRC. A recording
+without book checkpoints still receives the framing and sequence checks.
+Crossed final books are counted separately because the simulator
 configuration permits them. Legacy files can be inspected without
 `--strict` and produce a warning about unknown completeness.

@@ -4,6 +4,10 @@ The [original experiment](benchmarks.md) counted snapshots but left their
 cost open. This follow-up at [f422cad](https://github.com/Pratzz1202/market-data-dissemination-simulator/commit/f422cad)
 adds process CPU time, serialized server bytes and a localhost TCP transport.
 
+These three-second trials delayed incrementals only. The
+[Linux recovery study](linux-recovery/README.md) measures how the results
+change when snapshots also incur processing delays.
+
 ## What changed with TCP?
 
 On a Linux runner, the same delayed reader went from 133.68 ms to
@@ -100,7 +104,10 @@ measurement window.
   and unrelated local traffic. All rates use decimal kB/s, or bytes per
   millisecond. Adding receive bytes would count loopback traffic twice.
 
-## Reproduce
+## Reproduce the workload
+
+Use the linked revisions for historical comparisons. The commands below
+run the same conditions against the current code.
 
 ```sh
 python3 tools/recovery_study.py --transport inprocess > build/local.csv

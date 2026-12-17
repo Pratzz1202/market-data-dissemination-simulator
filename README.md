@@ -1,112 +1,93 @@
 # Market data dissemination simulator
 
-[![CI](https://github.com/Pratzz1202/market-data-dissemination-simulator/actions/workflows/ci.yml/badge.svg)](https://github.com/Pratzz1202/market-data-dissemination-simulator/actions/workflows/ci.yml)
+[![CI](https://github.com/Pratzz1202/market-data-dissemination-simulator/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Pratzz1202/market-data-dissemination-simulator/actions/workflows/ci.yml)
 
-A C++20 server publishes synthetic order book depth over bidirectional
-gRPC. Each client rebuilds the book from a full snapshot and sequenced
-changes. The simulator measures what clients actually apply when the
-publisher skips updates or one reader falls behind.
+A C++20 testbed for measuring how a slow subscriber recovers a price-level
+order book. A publisher sends snapshots and sequenced updates over gRPC.
+Each reader rebuilds its own book. The load tester measures how old that
+book is, which updates reached every reader, and how much CPU and traffic
+recovery consumed.
 
-## How stale is a slow client's book?
+[Design](docs/design.md) · [Protocol](docs/protocol.md) · [Run experiments](docs/experiments.md) · [Linux results](docs/linux-recovery/README.md)
 
-One reader took an extra 5 ms per incremental on a 1,000-update/s feed.
-Three others read at full speed. In the [original in-process test](docs/benchmarks.md),
-shrinking the queue from 256 messages to four cut the delayed reader's
-mean book age from 139 ms to 8 ms. **Over TCP it stayed about two seconds
-behind with either queue.** Writes completed while data waited downstream.
+## What happens when a reader falls behind?
 
-The publisher can now limit how many data messages it sends before the
-reader reports progress. These are medians from eight TCP loopback runs
-per setting, each with four queue slots and a three-second measurement window.
+On queue overflow, **reset** discards pending messages for the instrument
+and sends a fresh snapshot. **Conflation** merges consecutive updates into
+the last unsent message when possible. Earlier messages keep their place.
 
-| Max outstanding | Slow reader's mean book age | CPU (% of one core) | Loopback traffic | Updates applied by all four |
-| ---: | ---: | ---: | ---: | ---: |
-| Off | 2,004.70 ms | 21.51% | 551 kB/s | 0% |
-| 1 | 3.23 ms | 42.95% | 1,106 kB/s | 16.63% |
-| 4 | 12.90 ms | 42.33% | 1,085 kB/s | 19.45% |
-| 16 | 43.02 ms | 42.38% | 1,076 kB/s | 19.47% |
+In [144 Linux trials](docs/linux-recovery/trials.csv), conflation reduced
+traffic in **all 72 paired comparisons**. It left the slow reader with an
+older book in **60 of 72**. The other 12 pairs used a single queue slot and
+the same extra processing delay for snapshots and incrementals.
 
-With the limit off, the delayed client was still reading warmup data.
-With it on, snapshots restored the latest book but skipped intervening
-changes. None of these settings delivered every event to the slow reader.
+| Queue slots | Outstanding limit | Change in book age | Change in traffic |
+| ---: | ---: | ---: | ---: |
+| 1 | 1 | −0.14 ms | −45.1% |
+| 4 | 4 | +12.67 ms | −28.1% |
 
-[CPU and TCP measurements](docs/resources.md) · [Recovery design](docs/design.md) ·
-[Protocol and recording format](docs/protocol.md)
+These are median paired changes from reset to conflation on plain TCP
+loopback. One of four readers took an extra 5 ms per frame. Each row covers
+three seeds. With one slot and one outstanding delivery, **neither policy
+delivered a single individual transition to all four readers** during the
+measurement windows. A recent book can still omit most of its history.
+
+The [full comparison](docs/linux-recovery/README.md) varies queue capacity,
+outstanding deliveries and snapshot cost independently. It also includes
+Linux netem delay, jitter and packet loss. The workload uses synthetic
+depth on one host. The simulator generates price levels
+without matching individual orders.
 
 ## Build and reproduce
 
-Install CMake 3.20+, a C++20 compiler, gRPC and Protobuf. On macOS use
-`brew install cmake grpc protobuf`. On Ubuntu install `build-essential
-cmake protobuf-compiler protobuf-compiler-grpc libprotobuf-dev libgrpc++-dev`.
+Use CMake 3.20+, a C++20 compiler, gRPC, Protobuf and Python 3. Python runs
+the CLI tests and experiment scripts.
+
+- macOS with Homebrew — `brew install cmake grpc protobuf`
+- Ubuntu 24.04 — `sudo apt install build-essential cmake pkg-config python3 protobuf-compiler protobuf-compiler-grpc libprotobuf-dev libgrpc++-dev`
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
+cmake --build build -j 4
 ctest --test-dir build --output-on-failure
-./build/mdd_loadtest --inprocess_config docs/bench_configs/fanout_1x100_1k.json \
-  --clients 4 --duration_sec 3 --measure_fanout --slow_clients 1 \
-  --incremental_processing_delay_ms 5 --queue_limit_per_instrument 4 \
-  --loopback --max_inflight 4
 ```
 
-Set `--max_inflight 0` for the control. Remove `--loopback` to use
-in-process gRPC. Run `python3 tools/recovery_study.py --transport
-loopback --windows > build/windows.csv` to repeat the full TCP sweep.
-
-## Measuring recovery costs
-
-Run the [burst and recovery experiments](docs/experiments.md) with configurable
-snapshot work, bounded latency histograms, live CRC32C checks, optional
-queue conflation and cumulative receipts. The historical table above uses
-the earlier generator and delays only incremental messages. The
-[Linux recovery study](docs/linux-recovery/README.md) varies snapshot cost,
-queue capacity and outstanding deliveries independently.
-
-## What happens if the last update goes missing?
+For a five-second comparison, run the command below with the default reset
+policy, then repeat it with `--conflate` appended.
 
 ```sh
-./build/mdd_loadtest --inprocess_config docs/bench_configs/fanout_1x100_1k.json \
-  --clients 4 --duration_sec 3 --measure_fanout --drop_every_n 1
+./build/mdd_loadtest --inprocess_config docs/bench_configs/burst_checked.json \
+  --clients 4 --duration_sec 5 --measure_fanout --slow_clients 1 \
+  --incremental_processing_delay_ms 5 --snapshot_processing_delay_ms 5 \
+  --queue_limit_per_instrument 1 --max_inflight 1 --loopback
 ```
 
-This suppresses every incremental before fan-out. Clients still receive
-periodic sequence numbers and request snapshots when behind. Expect zero
-delivered incrementals, nonzero resyncs and no incremental latency samples.
-If a client queue fills, the publisher replaces pending data with a
-current snapshot during the same publish call.
+Compare the mean in `book_age_ns client=0`, the `complete` count in
+`fanout`, and the byte counts in `resources`.
+Remove `--loopback` for in-process gRPC. The [experiment guide](docs/experiments.md)
+covers the 30-second trials, timing definitions and validation checks.
 
-## Can old messages corrupt a new subscription?
+## Record and replay
 
-The client assigns a new generation on every rejoin. The
-[lifecycle test](tests/test_stream_lifecycle.cpp) sends a stale snapshot,
-watermark and delta after reusing a subscription ID. It also tests a
-silent server and a reconnect to a lower sequence number. The CLI uses
-a five-second read timeout. [Compatibility and limits](docs/protocol.md)
-explain when another instrument can mask a stall.
-
-## Separate processes and replay
-
-Start the server, then run the client in another terminal.
+Start the server in one terminal and the client in another. The example
+uses an unauthenticated local connection.
 
 ```sh
-./build/mdd_server --config instruments.json --seed 123 \
+./build/mdd_server --config docs/bench_configs/burst_checked.json --seed 123 \
   --address 127.0.0.1:50051 --health_port 8081 --record_path build/feed.record
 ```
 
 ```sh
-./build/mdd_client --host localhost:50051 --subscribe BTC-USD --subscribe ETH-USD --depth 10
+./build/mdd_client --host 127.0.0.1:50051 --subscribe BTC-USD --depth 10
 ```
 
-The health service exposes `/healthz`, `/readyz` and `/metrics`.
-Stop the server with Ctrl-C to finalize its recording, then run
-`./build/mdd_replay --record_path build/feed.record --strict`.
-Strict replay requires a complete MDD2 file. It checks framing, checksum,
-sequence continuity, snapshot consistency and final levels.
+Stop the server with Ctrl-C to write the recording footer, then run
+`./build/mdd_replay --record_path build/feed.record --strict`. Replay
+checks file integrity, sequence continuity and recorded book checksums.
+The recording captures source events before any simulated delivery loss.
 
-The source generates aggregate price levels. It does not match orders.
-Experiments use in-process gRPC or TCP loopback. Application-level drops
-remove source messages. Linux netem impairs packets below TCP instead.
-They establish no latency bound for a network or a live exchange.
-The example uses insecure local transport.
+The server exposes `/healthz`, `/readyz` and `/metrics` on port 8081 in
+this example. See [stream recovery](docs/design.md) for how watermarks
+expose a missing final update and why a subscription needs its own generation.
 
 [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)

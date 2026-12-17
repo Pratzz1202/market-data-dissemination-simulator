@@ -22,5 +22,3 @@ Format changed C++ files with the repository's clang-format settings.
 For performance claims include raw per-run rows, hardware and software
 versions, input profile, warmup, measurement interval and trial order.
 Compare equivalent input streams. Report failed or excluded trials and why.
-The repository maintainer reviews issues and pull requests. Support is
-best effort through the public issue tracker.

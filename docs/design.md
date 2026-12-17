@@ -55,7 +55,8 @@ delta depends on earlier deltas. Keeping only the last one could silently
 lose an update at a different price. By default on overflow the publisher
 builds a full snapshot immediately, reuses it for affected clients in that
 publish cycle and replaces only their pending data for that instrument.
-An [opt-in conflation policy](protocol.md#conflation-on-overflow) can instead replace a contiguous unsent tail.
+The [conflation policy](protocol.md#conflation-on-overflow) merges
+contiguous changes at the tail of a full queue when possible.
 No additional tick is required. A message already in a gRPC write cannot
 be recalled.
 
@@ -100,9 +101,9 @@ delivery and recovery path. Both instances share the same generator.
 | Resync served | A requested replacement snapshot enters a client queue |
 | Applied | A client validates and commits a message to its local book |
 
-A server enqueue is not a receipt. [gRPC flow control](https://grpc.io/docs/guides/flow-control/)
-allows buffering after a write. Count-based limits also leave memory
-dependent on book depth, active subscriptions and transport buffers.
+[gRPC flow control](https://grpc.io/docs/guides/flow-control/) allows buffering
+after a write. A reader receipt confirms that handling finished. Memory
+use still depends on book depth, active subscriptions and transport buffers.
 
 [Aquilina, Budish and O'Neill](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=3636323)
 use exchange messages to observe failed actions that book data omits.

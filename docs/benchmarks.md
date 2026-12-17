@@ -78,8 +78,9 @@ python3 tools/recovery_study.py > build/trials.csv
 ```
 
 The [current script](../tools/recovery_study.py) includes resource counters
-and rotates five conditions through five starting positions. Each trial starts a fresh server, uses seed 123,
-warms up for one second and measures three seconds. The [source](bench_configs/fanout_1x100_1k.json)
+and rotates five conditions through five starting positions. Each trial
+starts a fresh server with seed 123, warms up for one second and
+measures three seconds. The [source](bench_configs/fanout_1x100_1k.json)
 targets 1,000 updates per second for one symbol with 40 initial levels
 per side. The delay applies to incrementals only. All clients share an
 in-process gRPC channel. Host scheduling and buffering affect results.

@@ -23,13 +23,13 @@ With one slot and one credit, median loopback age was 8.68 ms for reset
 and 8.53 ms for conflation. On netem it was 10.90 and 10.75 ms. Neither
 policy delivered a single individual transition to all four readers in
 those 12 trials. The small age differences do not establish equivalence
-or a reliable speed advantage. The earlier loopback run even had the
-opposite sign.
+or a reliable speed advantage. The [excluded first sweep](#earlier-run-excluded)
+reported the opposite sign on loopback.
 
 With four slots and four credits, omitting extra snapshot work increased
-the loopback age penalty to 20.37 ms. Charging 1 μs per level gave a
-20.37 ms penalty too. Accounting for snapshot cost explains only part
-of the gap. A reset replaces the entire queue. Tail-only conflation can
+the loopback age penalty from 12.67 ms to 20.37 ms. Charging 1 μs per
+level also yielded 20.37 ms after rounding. A reset replaces the entire
+queue. Tail-only conflation can
 leave three older frames ahead of the newest state. These trials did
 not measure residence time in each queue position.
 

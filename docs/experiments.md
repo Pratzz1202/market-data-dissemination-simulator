@@ -1,6 +1,6 @@
 # Measuring recovery cost
 
-Run the [Release build](../README.md#build-and-reproduce) first. Use a dedicated
+Start with the [Release build](../README.md#build-and-reproduce). Use a dedicated
 host for comparisons and record the revision, OS, CPU, compiler and library versions.
 Run one process at a time. Keep the original [Linux TCP study](resources.md)
 separate from new runs because the generator and instrumented wire messages changed.
@@ -26,7 +26,9 @@ one million), the baseline rate is R(1 − md)/(1 − d). The scheduler computes
 each deadline from the event index using integer arithmetic, including cycles
 with fractional event counts. A duty times multiplier of one leaves a silent
 baseline. An omitted rate inherits the default. Explicit zero sends heartbeats
-only. Burst timing does not consume book random numbers.
+only. Burst timing uses no random numbers from the book generator.
+Unknown JSON fields are rejected so misspelled options cannot silently
+change a trial.
 
 ## Run paired experiments
 
@@ -84,7 +86,8 @@ loss on that namespace's loopback device. Both directions cross this device.
 The profiles share a host and run in fixed order. The simulation seed
 controls book generation, not the kernel's random packet process.
 
-The Linux workflow crosses queue and window sizes 1 and 4 with all three
+The [manual Linux workflow](../.github/workflows/linux-recovery.yml) crosses
+queue and window sizes 1 and 4 with all three
 snapshot costs. Each runner compares reset and conflation for both profiles,
 with seeds 123–125. Compute paired differences within a runner. Different
 queue/window/cost combinations can run on different hosts, so comparisons
@@ -120,17 +123,26 @@ machine. It cannot establish physical-NIC or multicast behavior.
 
 ## Diagnose a quiet instrument
 
-The local monitor samples every 50 ms. With a remote `--host`, pass
-`--server_metrics_endpoint http://host:8081/metrics` and `--stall_timeout_ms`
-above 250. The client shares one scrape per sampling round across all
-subscriptions, then waits 50 ms. Missing or stale client identities and
-failed scrapes give UNKNOWN. Scraping introduces monitoring overhead. Each observation concerns one
-client and instrument. A callback running beyond the threshold takes precedence.
-Otherwise a stale source loop indicates a publisher stall. A long write, or
-stale client progress with queued data or exhausted credit, indicates downstream
-congestion. An idle source with fresh watermarks is healthy. Unexplained silence
-or missing observations stay unknown. These are sampled indicators, not a
-causal diagnosis of coincident failures. Server metrics include loop age,
-delivery-window saturation and time spent writing. The stream timeout is separate.
+For a local source, set `--stall_timeout_ms` above the 250 ms heartbeat
+interval. For a separate server, also pass
+`--server_metrics_endpoint http://host:8081/metrics`. The monitor uses
+one scrape per round across subscriptions, then waits 50 ms. Scrapes add
+overhead. The stream-wide [read timeout](protocol.md#when-a-stream-goes-silent)
+operates independently.
+
+| Observation | Meaning at the sample time |
+| --- | --- |
+| `ACTIVE` | Recent publisher and reader progress |
+| `IDLE` | Zero configured update rate with recent reader progress |
+| `CLIENT_CALLBACK_BLOCKED` | A callback exceeded the threshold |
+| `INSTRUMENT_STALL` | The publisher loop has not advanced |
+| `DOWNSTREAM_CONGESTION` | A write stalled, or a stale reader has queued data or no remaining credit |
+| `UNKNOWN` | Insufficient evidence, including a failed scrape |
+
+The load tester exits with status 2 if a subscription is rejected or a
+client never receives a server hello. Zero incrementals alone can be
+legitimate during a blackout or on an idle feed. Missing or malformed
+remote counters invalidate the scrape. If a counter decreases between
+samples, the tool reports absolute totals and omits deltas.
 
 [Linux results and raw data](linux-recovery/README.md) · [Local pilot](pilot/README.md)
