@@ -9,8 +9,7 @@ namespace mdd::common {
 
 namespace {
 
-// A single recorded event is one snapshot or one incremental; anything past
-// this bound means a corrupt or foreign file, not real data.
+// Bound each allocation before reading the payload.
 constexpr uint32_t kMaxRecordBytes = 64u * 1024u * 1024u;
 
 constexpr std::string_view kMagic = "MDD2";

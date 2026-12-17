@@ -45,9 +45,7 @@ void MarketDataServiceImpl::StartSimulation() {
     return;
   }
 
-  // Baseline snapshots make fresh recordings replayable without gaps; the
-  // first recorded incremental would otherwise have no predecessor state and
-  // strict replay would flag it.
+  // Record each baseline before starting any producer.
   if (recorder_.Enabled()) {
     for (const auto& instrument_id : simulator_.InstrumentIds()) {
       recorder_.RecordSnapshot(

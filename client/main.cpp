@@ -23,10 +23,6 @@ std::atomic<bool> g_stop{false};
 
 void HandleSignal(int /*signal*/) { g_stop.store(true); }
 
-// Installed without SA_RESTART so a Ctrl-C interrupts the blocking stdin read
-// in interactive mode instead of hanging until the next Enter.
-// Note: "= {}" rather than "{}" — clang-format 18 (Ubuntu CI) and 21 (macOS)
-// disagree on brace-init spacing after an elaborated type specifier.
 void InstallSignalHandlers() {
   std::signal(SIGPIPE, SIG_IGN);
   struct sigaction action = {};
@@ -56,63 +52,37 @@ struct CliOptions {
 };
 
 bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
-  for (int i = 1; i < argc; ++i) {
-    const std::string arg = argv[i];
-    auto next = [&]() -> const char* {
-      if (i + 1 >= argc) {
-        if (error != nullptr) {
-          *error = "missing value for " + arg;
-        }
-        return nullptr;
-      }
-      return argv[++i];
-    };
-    auto next_number = [&](auto* out) {
-      const char* value = next();
-      if (value == nullptr) {
-        return false;
-      }
-      if (!mdd::common::ParseNumber(value, out)) {
-        if (error != nullptr) {
-          *error = "invalid numeric value for " + arg + ": " + value;
-        }
-        return false;
-      }
-      return true;
-    };
-
+  mdd::common::Arguments args(argc, argv, error);
+  std::string arg;
+  while (args.Next(arg)) {
     if (arg == "--host") {
-      const char* value = next();
-      if (value == nullptr) return false;
-      options->host = value;
+      if (!args.Read(options->host)) return false;
     } else if (arg == "--subscribe") {
-      const char* value = next();
-      if (value == nullptr) return false;
-      options->instruments.emplace_back(value);
+      if (!args.Read(options->instruments)) return false;
     } else if (arg == "--depth") {
-      if (!next_number(&options->depth)) return false;
+      if (!args.Read(options->depth)) return false;
     } else if (arg == "--no_reconnect") {
       options->auto_reconnect = false;
     } else if (arg == "--reconnect_delay_ms") {
-      if (!next_number(&options->reconnect_delay_ms)) return false;
+      if (!args.Read(options->reconnect_delay_ms)) return false;
     } else if (arg == "--conflate") {
       options->conflate = true;
     } else if (arg == "--max_ack_delay_ms") {
-      if (!next_number(&options->max_ack_delay_ms)) return false;
+      if (!args.Read(options->max_ack_delay_ms)) return false;
     } else if (arg == "--max_inflight") {
-      if (!next_number(&options->max_inflight)) return false;
+      if (!args.Read(options->max_inflight)) return false;
     } else if (arg == "--connect_timeout_ms") {
-      if (!next_number(&options->connect_timeout_ms)) return false;
+      if (!args.Read(options->connect_timeout_ms)) return false;
       if (!options->connect_timeout_ms) {
         *error = "--connect_timeout_ms must be positive";
         return false;
       }
     } else if (arg == "--read_timeout_ms") {
-      if (!next_number(&options->read_timeout_ms)) return false;
+      if (!args.Read(options->read_timeout_ms)) return false;
     } else if (arg == "--ping_interval_ms") {
-      if (!next_number(&options->ping_interval_ms)) return false;
+      if (!args.Read(options->ping_interval_ms)) return false;
     } else if (arg == "--duration_sec") {
-      if (!next_number(&options->duration_sec)) return false;
+      if (!args.Read(options->duration_sec)) return false;
     } else if (arg == "--interactive") {
       options->interactive = true;
     } else if (arg == "--quiet") {
@@ -196,8 +166,6 @@ int main(int argc, char** argv) {
 
   InstallSignalHandlers();
 
-  // The standalone client is a human-watched demo tool: per-update activity
-  // is the point, so debug-level logging is on unless --quiet.
   if (!options.quiet) {
     mdd::common::Logger::Instance().SetMinLevel(mdd::common::LogLevel::kDebug);
   }
@@ -216,7 +184,8 @@ int main(int argc, char** argv) {
   std::atomic<bool> failed{false};
   mdd::client::ClientSessionCallbacks callbacks;
   callbacks.on_error = [&](const std::string& code) {
-    if (code == "PERSISTENT_CHECKSUM_MISMATCH" || code == "PERSISTENT_INVALID_SNAPSHOT" ||
+    if ((!options.interactive && code == "UNKNOWN_INSTRUMENT") ||
+        code == "PERSISTENT_CHECKSUM_MISMATCH" || code == "PERSISTENT_INVALID_SNAPSHOT" ||
         (!options.auto_reconnect && (code == "INVALID_SNAPSHOT_LIMIT" || code == "CONNECT_FAILED" ||
                                      code == "STREAM_FAILED" || code == "STREAM_ENDED"))) {
       if (!failed.exchange(true)) std::cerr << code << "\n";

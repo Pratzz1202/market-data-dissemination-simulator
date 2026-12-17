@@ -1,11 +1,6 @@
 name: Linux recovery sweep
 on:
   workflow_dispatch:
-  push:
-    branches: [study/recovery-costs]
-    paths:
-      - '.github/workflows/linux-recovery.yml'
-      - 'tools/linux_recovery.sh'
 
 permissions:
   contents: read

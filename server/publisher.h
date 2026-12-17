@@ -31,8 +31,6 @@ class ClientConnection {
                    grpc::ServerReaderWriter<mdd::ServerMsg, mdd::ClientMsg>* stream,
                    size_t per_instrument_queue_limit);
 
-  const std::string& ClientId() const;
-
   // A watermark never displaces data or consumes an incremental slot.
   using Checkpoint = std::function<const mdd::Watermark*()>;
   bool Enqueue(const std::string& instrument_id, const mdd::ServerMsg& msg,
@@ -46,9 +44,7 @@ class ClientConnection {
   Progress Inspect(const std::string& id) const;
   std::string QueueMetrics() const;
 
-  // Replaces everything pending for the instrument with the given message
-  // (reset-snapshot semantics: queued incrementals are stale once a newer
-  // snapshot supersedes them).
+  // A snapshot supersedes all queued data for its instrument.
   bool EnqueueReset(const std::string& instrument_id, const mdd::ServerMsg& msg);
 
   void SetWindow(uint32_t limit);

@@ -8,11 +8,36 @@
 #include "common/schedule.h"
 #include "server/simulator.h"
 #include "tests/test_util.h"
+#include "tools/metrics_client.h"
 
 namespace {
 using namespace std::chrono_literals;
 using mdd::common::Histogram;
 using mdd::common::Schedule;
+
+int RemoteCounters() {
+  mdd::common::MetricsRegistry registry;
+  registry.IncrementIncrementals(7);
+  registry.IncrementSuperseded(3);
+  const auto body = registry.ToPrometheusText();
+  auto parsed = mdd::bench::ParseServerMetrics(body);
+  CHECK(parsed && parsed->total_incrementals == 7 && parsed->total_superseded == 3);
+  const auto baseline = parsed.value();
+  auto current = baseline;
+  current.total_incrementals++;
+  current.incremental_rate_per_sec = 0;
+  CHECK(!mdd::bench::CountersDecreased(current, baseline));
+  current.total_superseded = 0;
+  CHECK(mdd::bench::CountersDecreased(current, baseline));
+  CHECK(!mdd::bench::ParseServerMetrics("mdd_incrementals_total 7\n"));
+  const std::string field = "mdd_incrementals_total 7";
+  for (const auto* value : {"-1", "7foo", "18446744073709551616"}) {
+    auto malformed = body;
+    malformed.replace(body.find(field) + field.size() - 1, 1, value);
+    CHECK(!mdd::bench::ParseServerMetrics(malformed));
+  }
+  return 0;
+}
 
 int ScheduleTests() {
   CHECK(!Schedule::Valid(1000, 11, 200, 100000));
@@ -99,4 +124,4 @@ int IdenticalBookPaths() {
   return 0;
 }
 }  // namespace
-int main() { return ScheduleTests() || Histograms() || IdenticalBookPaths(); }
+int main() { return RemoteCounters() || ScheduleTests() || Histograms() || IdenticalBookPaths(); }

@@ -142,10 +142,8 @@ void ClientSession::Subscribe(const std::string& instrument_id, uint32_t depth,
     subscribe->set_requested_depth(depth);
     subscribe->set_subscription_id(subscription_id);
     subscribe->set_generation(generation);
-    // Checked under desired_mu_: Run() flips stream_connected_ under the same
-    // lock after snapshotting the desired set, so a concurrent Subscribe
-    // either lands in that snapshot or observes connected and enqueues here —
-    // never neither (which silently lost the subscription until reconnect).
+    // The same lock covers the reconnect snapshot and this enqueue.
+    // A subscription takes exactly one of those paths.
     if (stream_connected_.load()) {
       Enqueue(msg);
     }
@@ -442,10 +440,7 @@ void ClientSession::WriterLoop(grpc::ClientReaderWriter<mdd::ClientMsg, mdd::Ser
       if (stop_.load() || !stream_active->load()) {
         break;
       }
-      if (outbound_queue_.empty()) {
-        continue;
-      }
-      outgoing = outbound_queue_.front();
+      outgoing = std::move(outbound_queue_.front());
       outbound_queue_.pop_front();
     }
 
@@ -581,13 +576,13 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
   // Check after any artificial delay, under the same lock as subscribe and
   // unsubscribe. Never hold this lock while calling user code.
   std::unique_lock<std::mutex> lock(desired_mu_, std::defer_lock);
-  auto current = [&](const std::string& id) {
+  auto current = [&](const std::string& id) -> DesiredSubscription* {
     lock.lock();
     const auto it = desired_subscriptions_.find(id);
     if (it == desired_subscriptions_.end() || it->second.generation != msg.generation())
-      return false;
+      return nullptr;
     it->second.last_rx_ns = common::MonotonicNs();
-    return true;
+    return &it->second;
   };
   switch (msg.payload_case()) {
     case mdd::ServerMsg::kServerHello: {
@@ -609,11 +604,11 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
       break;
     }
     case mdd::ServerMsg::kWatermark: {
-      if (!current(msg.watermark().instrument_id())) return;
       const auto& wm = msg.watermark();
+      auto* sub = current(wm.instrument_id());
+      if (!sub) return;
       const auto result = apply_engine_.OnWatermark(wm);
-      if (result.decision == ApplyDecision::kApplied)
-        desired_subscriptions_.at(wm.instrument_id()).checksum_failures = 0;
+      if (result.decision == ApplyDecision::kApplied) sub->checksum_failures = 0;
       lock.unlock();
       if (result.decision == ApplyDecision::kNeedResync) {
         RequestResync(msg.watermark().instrument_id(), result.reason, result.expected_prev,
@@ -628,48 +623,36 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
       const auto delay = uint64_t{options_.snapshot_processing_delay_ms} * 1'000'000 +
                          levels * options_.snapshot_ns_per_level;
       if (delay && !WaitNs(delay)) return;
-      if (!current(id)) return;
+      auto* sub = current(id);
+      if (!sub) return;
       bool mismatch = false;
       const auto begin = common::MonotonicNs();
       const bool applied = apply_engine_.OnSnapshot(msg.snapshot(), &mismatch);
       const auto apply_ns = common::MonotonicNs() - begin;
       const auto applied_ns = common::NowNs();
-      auto sub_it = desired_subscriptions_.find(id);
       if (applied) {
-        if (sub_it != desired_subscriptions_.end()) {
-          if (sub_it->second.invalid_snapshot_retries > 0 ||
-              sub_it->second.unresolved_invalid_snapshot) {
-            sub_it->second.invalid_snapshot_failures = 0;
-          }
-          sub_it->second.invalid_snapshot_retries = 0;
-          sub_it->second.unresolved_invalid_snapshot = false;
-          sub_it->second.invalid_snapshot_failure_counted = false;
-        }
+        // A fresh connection's initial snapshot alone cannot prove recovery.
+        if (sub->invalid_snapshot_retries || sub->unresolved_invalid_snapshot)
+          sub->invalid_snapshot_failures = 0;
+        sub->invalid_snapshot_retries = 0;
+        sub->unresolved_invalid_snapshot = false;
+        sub->invalid_snapshot_failure_counted = false;
         lock.unlock();
       } else {
-        uint64_t retries = 1;
-        uint64_t total_failures = 0;
-        bool already_counted = false;
-        if (sub_it != desired_subscriptions_.end()) {
-          ++sub_it->second.invalid_snapshot_retries;
-          sub_it->second.unresolved_invalid_snapshot = true;
-          retries = sub_it->second.invalid_snapshot_retries;
-          total_failures = sub_it->second.invalid_snapshot_failures;
-          already_counted = sub_it->second.invalid_snapshot_failure_counted;
-        }
-        const uint64_t last_seq = apply_engine_.LastSeq(id).value_or(0);
-        if (retries <= static_cast<uint64_t>(options_.max_invalid_snapshot_retries)) {
+        const uint64_t retries = ++sub->invalid_snapshot_retries;
+        if (retries <= options_.max_invalid_snapshot_retries) {
+          sub->unresolved_invalid_snapshot = true;
+          const uint64_t last_seq = apply_engine_.LastSeq(id).value_or(0);
           lock.unlock();
           RequestResync(id, mismatch ? "CHECKSUM_MISMATCH" : "INVALID_SNAPSHOT", last_seq,
                         msg.generation(), true);
         } else {
-          if (sub_it != desired_subscriptions_.end()) {
-            sub_it->second.unresolved_invalid_snapshot = false;
-            if (!already_counted) {
-              total_failures = ++sub_it->second.invalid_snapshot_failures;
-              sub_it->second.invalid_snapshot_failure_counted = true;
-            }
+          sub->unresolved_invalid_snapshot = false;
+          if (!sub->invalid_snapshot_failure_counted) {
+            ++sub->invalid_snapshot_failures;
+            sub->invalid_snapshot_failure_counted = true;
           }
+          const uint64_t total_failures = sub->invalid_snapshot_failures;
           const bool persistent =
               options_.max_invalid_snapshot_reconnects > 0 &&
               total_failures >= static_cast<uint64_t>(options_.max_invalid_snapshot_reconnects);
@@ -713,19 +696,17 @@ void ClientSession::HandleServerMessage(const mdd::ServerMsg& msg) {
           !WaitInterruptible(options_.incremental_processing_delay_ms)) {
         return;
       }
-      if (!current(msg.incremental().instrument_id())) return;
+      auto* sub = current(msg.incremental().instrument_id());
+      if (!sub) return;
       const auto begin = common::MonotonicNs();
       const auto result = apply_engine_.OnIncremental(msg.incremental(), peer_conflation_);
       const auto apply_ns = common::MonotonicNs() - begin;
       const auto applied_ns = common::NowNs();
       if (result.decision == ApplyDecision::kApplied) {
-        const auto sub_it = desired_subscriptions_.find(msg.incremental().instrument_id());
-        if (sub_it != desired_subscriptions_.end()) {
-          sub_it->second.invalid_snapshot_failures = 0;
-          if (msg.incremental().has_book_crc32c()) sub_it->second.checksum_failures = 0;
-          sub_it->second.unresolved_invalid_snapshot = false;
-          sub_it->second.invalid_snapshot_failure_counted = false;
-        }
+        sub->invalid_snapshot_failures = 0;
+        if (msg.incremental().has_book_crc32c()) sub->checksum_failures = 0;
+        sub->unresolved_invalid_snapshot = false;
+        sub->invalid_snapshot_failure_counted = false;
       }
       lock.unlock();
       if (result.decision == ApplyDecision::kApplied) {

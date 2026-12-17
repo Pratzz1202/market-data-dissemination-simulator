@@ -2,17 +2,13 @@
 
 #include <cstdint>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "mdd.pb.h"
 
 namespace mdd::server {
 
-// Populated by BuildRuntimeConfig, which resolves every field from the proto
-// config (member initializers here would be dead code masquerading as
-// defaults). publish_depth, tick_size, and base_price are required by
-// ValidateConfig; the rest fall back inside BuildRuntimeConfig.
+// BuildRuntimeConfig resolves omitted fields in the wire configuration.
 struct InstrumentRuntimeConfig {
   std::string instrument_id;
   std::string symbol;
@@ -38,13 +34,8 @@ struct RuntimeConfig {
 
 RuntimeConfig BuildRuntimeConfig(const mdd::InstrumentsConfig& config);
 
-// Replicates the first configured instrument across [1..synthetic_instruments]
-// using a +100 base-price stride, validating that every generated ladder fits
-// within int64_t bounds before constructing Simulator.
+// Validate the last synthetic ladder before allocating the expanded configuration.
 bool ExpandSyntheticInstruments(uint32_t synthetic_instruments, RuntimeConfig* config,
                                 std::string* error);
-
-std::unordered_map<std::string, InstrumentRuntimeConfig> BuildInstrumentIndex(
-    const RuntimeConfig& config);
 
 }  // namespace mdd::server

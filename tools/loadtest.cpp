@@ -1,20 +1,12 @@
-#include <fcntl.h>
 #include <grpcpp/grpcpp.h>
-#include <netdb.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <ctime>
 #include <fstream>
 #include <iostream>
@@ -24,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "client/client_session.h"
@@ -35,6 +28,7 @@
 #include "server/instrument_config.h"
 #include "server/market_data_service.h"
 #include "tools/fanout.h"
+#include "tools/metrics_client.h"
 #include "tools/remote_progress.h"
 
 namespace {
@@ -191,9 +185,8 @@ struct InProcessHarness {
 
   ~InProcessHarness() { Stop(); }
 
-  // Only active for the single-instrument fanout experiment. One producer,
-  // observed after joining simulation threads, counts even discarded updates.
   ObservationWindow window;
+  // One producer records all source updates before simulated loss in fanout mode.
   uint64_t initial_seq = 0, final_seq = 0;
   mdd::common::Histogram source_delay;
   uint64_t source_anomalies = 0;
@@ -204,85 +197,55 @@ struct InProcessHarness {
 };
 
 bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
-  for (int i = 1; i < argc; ++i) {
-    const std::string arg = argv[i];
-    auto next = [&]() -> const char* {
-      if (i + 1 >= argc) {
-        if (error != nullptr) {
-          *error = "missing value for " + arg;
-        }
-        return nullptr;
-      }
-      return argv[++i];
-    };
-    auto next_number = [&](auto* out) {
-      const char* value = next();
-      if (value == nullptr) {
-        return false;
-      }
-      if (!mdd::common::ParseNumber(value, out)) {
-        if (error != nullptr) {
-          *error = "invalid numeric value for " + arg + ": " + value;
-        }
-        return false;
-      }
-      return true;
-    };
-
+  mdd::common::Arguments args(argc, argv, error);
+  std::string arg;
+  while (args.Next(arg)) {
     if (arg == "--host") {
-      const char* value = next();
-      if (value == nullptr) return false;
-      options->host = value;
+      if (!args.Read(options->host)) return false;
     } else if (arg == "--server_metrics_endpoint") {
-      const char* value = next();
-      if (value == nullptr) return false;
-      options->server_metrics_endpoint = value;
+      if (!args.Read(options->server_metrics_endpoint)) return false;
     } else if (arg == "--clients") {
-      if (!next_number(&options->clients)) return false;
+      if (!args.Read(options->clients)) return false;
     } else if (arg == "--duration_sec") {
-      if (!next_number(&options->duration_sec)) return false;
+      if (!args.Read(options->duration_sec)) return false;
     } else if (arg == "--warmup_sec") {
-      if (!next_number(&options->warmup_sec)) return false;
+      if (!args.Read(options->warmup_sec)) return false;
     } else if (arg == "--depth") {
-      if (!next_number(&options->depth)) return false;
+      if (!args.Read(options->depth)) return false;
     } else if (arg == "--incremental_processing_delay_ms") {
-      if (!next_number(&options->incremental_processing_delay_ms)) return false;
+      if (!args.Read(options->incremental_processing_delay_ms)) return false;
     } else if (arg == "--snapshot_processing_delay_ms") {
-      if (!next_number(&options->snapshot_processing_delay_ms)) return false;
+      if (!args.Read(options->snapshot_processing_delay_ms)) return false;
     } else if (arg == "--snapshot_ns_per_level") {
-      if (!next_number(&options->snapshot_ns_per_level)) return false;
+      if (!args.Read(options->snapshot_ns_per_level)) return false;
     } else if (arg == "--stall_timeout_ms") {
-      if (!next_number(&options->stall_timeout_ms)) return false;
+      if (!args.Read(options->stall_timeout_ms)) return false;
     } else if (arg == "--slow_clients") {
       uint32_t n = 0;
-      if (!next_number(&n)) return false;
+      if (!args.Read(n)) return false;
       options->slow_clients = n;
     } else if (arg == "--conflate") {
       options->conflate = true;
     } else if (arg == "--max_ack_delay_ms") {
-      if (!next_number(&options->max_ack_delay_ms)) return false;
+      if (!args.Read(options->max_ack_delay_ms)) return false;
     } else if (arg == "--max_inflight") {
-      if (!next_number(&options->max_inflight)) return false;
+      if (!args.Read(options->max_inflight)) return false;
     } else if (arg == "--loopback") {
       options->loopback = true;
     } else if (arg == "--measure_fanout") {
       options->measure_fanout = true;
     } else if (arg == "--instrument") {
-      const char* value = next();
-      if (value == nullptr) return false;
-      options->instruments.emplace_back(value);
+      if (!args.Read(options->instruments)) return false;
     } else if (arg == "--inprocess_config") {
-      const char* value = next();
-      if (value == nullptr) return false;
-      options->inprocess_config = value;
+      if (!args.Read(options->inprocess_config)) return false;
     } else if (arg == "--synthetic_instruments") {
-      if (!next_number(&options->synthetic_instruments)) return false;
+      if (!args.Read(options->synthetic_instruments)) return false;
     } else if (arg == "--seed") {
-      if (!next_number(&options->seed)) return false;
+      if (!args.Read(options->seed)) return false;
     } else if (arg == "--drop_every_n") {
-      if (!next_number(&options->drop_every_n)) return false;
+      if (!args.Read(options->drop_every_n)) return false;
     } else if (arg == "--queue_limit_per_instrument") {
-      if (!next_number(&options->queue_limit_per_instrument)) return false;
+      if (!args.Read(options->queue_limit_per_instrument)) return false;
     } else if (arg == "--verbose_logs") {
       options->verbose_logs = true;
     } else if (arg == "--help") {
@@ -296,6 +259,15 @@ bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
     }
   }
 
+  if (std::unordered_set<std::string>(options->instruments.begin(), options->instruments.end())
+          .size() != options->instruments.size()) {
+    if (error) *error = "duplicate --instrument";
+    return false;
+  }
+  if (!options->inprocess_config.empty() && !options->server_metrics_endpoint.empty()) {
+    if (error) *error = "--server_metrics_endpoint requires a remote server";
+    return false;
+  }
   if (!options->clients || !options->queue_limit_per_instrument ||
       options->slow_clients.value_or(0) > options->clients) {
     if (error)
@@ -366,240 +338,6 @@ void PrintUsage() {
             << "  --help\n";
 }
 
-struct HttpEndpoint {
-  std::string host;
-  std::string port;
-  std::string path;
-};
-
-bool ParseHttpEndpoint(const std::string& endpoint, HttpEndpoint* parsed, std::string* error) {
-  static constexpr const char* kPrefix = "http://";
-  if (!endpoint.starts_with(kPrefix)) {
-    if (error != nullptr) {
-      *error = "server_metrics_endpoint must start with http://";
-    }
-    return false;
-  }
-
-  const std::string rest = endpoint.substr(std::char_traits<char>::length(kPrefix));
-  const size_t slash_pos = rest.find('/');
-  const std::string host_port = slash_pos == std::string::npos ? rest : rest.substr(0, slash_pos);
-  const std::string path = slash_pos == std::string::npos ? "/metrics" : rest.substr(slash_pos);
-  const size_t colon_pos = host_port.rfind(':');
-  if (host_port.empty() || colon_pos == std::string::npos || colon_pos == 0 ||
-      colon_pos + 1 >= host_port.size()) {
-    if (error != nullptr) {
-      *error = "server_metrics_endpoint must be formatted as http://host:port/path";
-    }
-    return false;
-  }
-
-  if (parsed != nullptr) {
-    parsed->host = host_port.substr(0, colon_pos);
-    parsed->port = host_port.substr(colon_pos + 1);
-    parsed->path = path;
-  }
-  return true;
-}
-
-bool FetchHttpBody(const HttpEndpoint& endpoint, std::string* body, std::string* error,
-                   std::chrono::milliseconds budget = std::chrono::milliseconds(1000)) {
-  const auto deadline = std::chrono::steady_clock::now() + budget;
-  auto ready = [&](int fd, short events) {
-    while (true) {
-      const auto left =
-          std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-      if (left.count() <= 0) return false;
-      pollfd pfd{fd, events, 0};
-      const int result = ::poll(&pfd, 1, static_cast<int>(left.count()));
-      if (result < 0 && errno == EINTR) continue;
-      return result > 0;
-    }
-  };
-  if (body == nullptr) {
-    if (error != nullptr) {
-      *error = "internal error: null body pointer";
-    }
-    return false;
-  }
-
-  addrinfo hints{};
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-
-  addrinfo* results = nullptr;
-  const int rc = ::getaddrinfo(endpoint.host.c_str(), endpoint.port.c_str(), &hints, &results);
-  if (rc != 0) {
-    if (error != nullptr) {
-      *error = std::string("getaddrinfo failed: ") + ::gai_strerror(rc);
-    }
-    return false;
-  }
-
-  int socket_fd = -1;
-  for (addrinfo* address = results; address != nullptr; address = address->ai_next) {
-    socket_fd = ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
-    if (socket_fd < 0) {
-      continue;
-    }
-    if (::fcntl(socket_fd, F_SETFL, O_NONBLOCK) == 0) {
-      if (::connect(socket_fd, address->ai_addr, address->ai_addrlen) == 0) break;
-      if (errno == EINPROGRESS && ready(socket_fd, POLLOUT)) {
-        int status = 0;
-        socklen_t size = sizeof(status);
-        if (!::getsockopt(socket_fd, SOL_SOCKET, SO_ERROR, &status, &size) && !status) break;
-      }
-    }
-    ::close(socket_fd);
-    socket_fd = -1;
-  }
-  ::freeaddrinfo(results);
-
-  if (socket_fd < 0) {
-    if (error != nullptr) {
-      *error = "failed to connect to metrics endpoint";
-    }
-    return false;
-  }
-
-  const std::string request = "GET " + endpoint.path + " HTTP/1.1\r\nHost: " + endpoint.host +
-                              "\r\nConnection: close\r\n\r\n";
-
-  size_t sent = 0;
-  while (sent < request.size()) {
-    if (!ready(socket_fd, POLLOUT)) {
-      ::close(socket_fd);
-      if (error) *error = "metrics write timed out";
-      return false;
-    }
-    const ssize_t n = ::send(socket_fd, request.data() + sent, request.size() - sent, 0);
-    if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-    if (n <= 0) {
-      ::close(socket_fd);
-      if (error != nullptr) {
-        *error = "failed to send metrics request";
-      }
-      return false;
-    }
-    sent += static_cast<size_t>(n);
-  }
-
-  std::string response;
-  char buffer[4096];
-  while (true) {
-    if (!ready(socket_fd, POLLIN) || response.size() > size_t{4} * 1024 * 1024) {
-      ::close(socket_fd);
-      if (error) *error = "metrics timeout or response too large";
-      return false;
-    }
-    const ssize_t n = ::recv(socket_fd, buffer, sizeof(buffer), 0);
-    if (n == 0) break;
-    if (n < 0) {
-      if (errno == EINTR || errno == EAGAIN) continue;
-      ::close(socket_fd);
-      if (error) *error = "metrics read failed";
-      return false;
-    }
-    response.append(buffer, static_cast<size_t>(n));
-  }
-  ::close(socket_fd);
-
-  if (response.empty()) {
-    if (error != nullptr) {
-      *error = "empty response from metrics endpoint";
-    }
-    return false;
-  }
-
-  if (!response.starts_with("HTTP/1.1 200") && !response.starts_with("HTTP/1.0 200")) {
-    if (error != nullptr) {
-      *error = "metrics endpoint returned non-200 response";
-    }
-    return false;
-  }
-
-  const size_t header_end = response.find("\r\n\r\n");
-  if (header_end == std::string::npos) {
-    if (error != nullptr) {
-      *error = "invalid HTTP response";
-    }
-    return false;
-  }
-
-  *body = response.substr(header_end + 4);
-  return true;
-}
-
-std::optional<uint64_t> ParsePrometheusValue(const std::string& metrics_text,
-                                             const std::string& metric_name) {
-  const std::string prefix = metric_name + " ";
-  size_t start = 0;
-  while (start < metrics_text.size()) {
-    size_t end = metrics_text.find('\n', start);
-    if (end == std::string::npos) {
-      end = metrics_text.size();
-    }
-    const std::string line = metrics_text.substr(start, end - start);
-    if (line.rfind(prefix, 0) == 0) {
-      errno = 0;
-      const char* value_str = line.c_str() + prefix.size();
-      char* value_end = nullptr;
-      const unsigned long long parsed = std::strtoull(value_str, &value_end, 10);
-      if (errno == 0 && value_end != value_str) {
-        return static_cast<uint64_t>(parsed);
-      }
-    }
-    start = end + 1;
-  }
-  return std::nullopt;
-}
-
-std::optional<mdd::common::MetricsSnapshot> FetchMetricsSnapshotFromEndpoint(
-    const std::string& endpoint, std::string* error) {
-  HttpEndpoint parsed_endpoint;
-  if (!ParseHttpEndpoint(endpoint, &parsed_endpoint, error)) {
-    return std::nullopt;
-  }
-
-  std::string metrics_text;
-  if (!FetchHttpBody(parsed_endpoint, &metrics_text, error)) {
-    return std::nullopt;
-  }
-
-  mdd::common::MetricsSnapshot snapshot;
-  if (const auto v = ParsePrometheusValue(metrics_text, "mdd_connected_clients")) {
-    snapshot.connected_clients = *v;
-  }
-  if (const auto v = ParsePrometheusValue(metrics_text, "mdd_snapshots_total")) {
-    snapshot.total_snapshots = *v;
-  }
-  if (const auto v = ParsePrometheusValue(metrics_text, "mdd_incrementals_total")) {
-    snapshot.total_incrementals = *v;
-  }
-  if (const auto v = ParsePrometheusValue(metrics_text, "mdd_incremental_rate_per_sec")) {
-    snapshot.incremental_rate_per_sec = *v;
-  }
-  if (const auto v = ParsePrometheusValue(metrics_text, "mdd_resyncs_total")) {
-    snapshot.total_resyncs = *v;
-  }
-  if (const auto v = ParsePrometheusValue(metrics_text, "mdd_superseded_total")) {
-    snapshot.total_superseded = *v;
-  }
-  if (const auto v = ParsePrometheusValue(metrics_text, "mdd_backpressure_drops_total")) {
-    snapshot.total_backpressure_drops = *v;
-  }
-  if (const auto v = ParsePrometheusValue(metrics_text, "mdd_loss_simulated_drops_total")) {
-    snapshot.total_loss_simulated_drops = *v;
-  }
-  if (const auto v = ParsePrometheusValue(metrics_text, "mdd_drops_total")) {
-    snapshot.total_drops = *v;
-  } else {
-    snapshot.total_drops = snapshot.total_backpressure_drops + snapshot.total_loss_simulated_drops;
-  }
-
-  return snapshot;
-}
-
 struct LatencySummary {
   uint64_t p50 = 0;
   uint64_t p99 = 0;
@@ -630,9 +368,6 @@ void UpdatePeak(std::atomic<uint64_t>* peak, uint64_t value) {
   }
 }
 
-// Written by exactly one session read thread while running; main reads only
-// after Stop() joins that thread, so no lock is needed and the measurement
-// path never contends across clients.
 using mdd::common::Histogram;
 
 struct Measurements {
@@ -686,6 +421,7 @@ struct Measurements {
     levels += m.levels;
   }
 };
+// Each reader owns its stats until Stop() joins the session thread.
 struct SessionStats {
   std::vector<mdd::bench::Observation> trace;
   Measurements timings;
@@ -757,9 +493,9 @@ int main(int argc, char** argv) {
     mdd::common::Logger::Instance().SetMinLevel(mdd::common::LogLevel::kDebug);
   }
 
-  HttpEndpoint progress_endpoint;
-  if (options.stall_timeout_ms && options.inprocess_config.empty() &&
-      !ParseHttpEndpoint(options.server_metrics_endpoint, &progress_endpoint, &parse_error)) {
+  mdd::bench::HttpEndpoint endpoint;
+  if (!options.server_metrics_endpoint.empty() &&
+      !mdd::bench::ParseHttpEndpoint(options.server_metrics_endpoint, &endpoint, &parse_error)) {
     std::cerr << "error: " << parse_error << "\n";
     return 1;
   }
@@ -784,6 +520,7 @@ int main(int argc, char** argv) {
   std::atomic<bool> collecting{false};
   std::atomic<uint64_t> resyncs{0};
   std::atomic<uint64_t> errors{0};
+  std::atomic<bool> subscription_failed{false};
   std::atomic<uint64_t> connected{0};
   std::atomic<uint64_t> peak_connected{0};
 
@@ -820,7 +557,9 @@ int main(int argc, char** argv) {
         resyncs.fetch_add(1, std::memory_order_relaxed);
       }
     };
-    callbacks.on_error = [&](const std::string&) {
+    callbacks.on_error = [&](const std::string& code) {
+      if (code == "UNKNOWN_INSTRUMENT" || code == "ALREADY_SUBSCRIBED")
+        subscription_failed.store(true);
       if (collecting.load(std::memory_order_relaxed)) {
         errors.fetch_add(1, std::memory_order_relaxed);
       }
@@ -855,18 +594,19 @@ int main(int argc, char** argv) {
     std::this_thread::sleep_for(std::chrono::seconds(options.warmup_sec));
   }
 
-  // Baseline for server-side counters so warmup churn (connection storms,
-  // initial snapshots) is excluded from the reported deltas.
-  std::optional<mdd::common::MetricsSnapshot> baseline;
-  if (!options.inprocess_config.empty()) {
-    baseline = mdd::common::GlobalMetrics().Snapshot();
-  } else if (!options.server_metrics_endpoint.empty()) {
-    std::string metrics_error;
-    baseline = FetchMetricsSnapshotFromEndpoint(options.server_metrics_endpoint, &metrics_error);
-    if (!baseline.has_value()) {
-      std::cerr << "warn: baseline metrics fetch failed: " << metrics_error << "\n";
+  const auto read_metrics = [&]() -> std::optional<mdd::common::MetricsSnapshot> {
+    if (inprocess.service) return mdd::common::GlobalMetrics().Snapshot();
+    if (options.server_metrics_endpoint.empty()) return std::nullopt;
+    std::string body, error;
+    if (!FetchHttpBody(endpoint, &body, &error)) {
+      std::cerr << "warn: " << error << "\n";
+      return std::nullopt;
     }
-  }
+    auto counters = mdd::bench::ParseServerMetrics(body);
+    if (!counters) std::cerr << "warn: missing or invalid server counters\n";
+    return counters;
+  };
+  const auto baseline = read_metrics();
 
   // Linux loopback counts include both directions, protocol overhead and any
   // unrelated local traffic on this host. They are not per-socket counters.
@@ -903,7 +643,7 @@ int main(int argc, char** argv) {
         std::string metrics;
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now());
-        if (!FetchHttpBody(progress_endpoint, &metrics, nullptr,
+        if (!FetchHttpBody(endpoint, &metrics, nullptr,
                            std::min(remaining, std::chrono::milliseconds(100))))
           metrics.clear();
         remote.emplace(metrics);
@@ -936,18 +676,7 @@ int main(int argc, char** argv) {
   const auto snapshot_bytes = payload ? payload->snapshots.load() - snapshots_before : 0;
   const auto other_bytes = payload ? payload->other.load() - other_before : 0;
 
-  std::optional<mdd::common::MetricsSnapshot> final_metrics;
-  if (!options.inprocess_config.empty()) {
-    final_metrics = mdd::common::GlobalMetrics().Snapshot();
-  } else if (!options.server_metrics_endpoint.empty()) {
-    std::string metrics_error;
-    final_metrics =
-        FetchMetricsSnapshotFromEndpoint(options.server_metrics_endpoint, &metrics_error);
-    if (!final_metrics.has_value()) {
-      std::cerr << "warn: failed to fetch server metrics from " << options.server_metrics_endpoint
-                << ": " << metrics_error << "\n";
-    }
-  }
+  const auto final_metrics = read_metrics();
 
   for (auto& session : sessions) {
     session->Stop();
@@ -1025,11 +754,11 @@ int main(int argc, char** argv) {
             << " errors=" << errors.load() << " peak_connected=" << peak_connected.load() << "\n";
 
   if (final_metrics.has_value()) {
-    // .value() + local copies: cheap (a struct of counters) and keeps
-    // bugprone-unchecked-optional-access satisfied across compiler versions.
-    const mdd::common::MetricsSnapshot current = final_metrics.value();
-    if (baseline.has_value()) {
-      const mdd::common::MetricsSnapshot base = baseline.value();
+    const auto& current = final_metrics.value();
+    const bool reset = baseline && mdd::bench::CountersDecreased(current, *baseline);
+    if (reset) std::cerr << "warn: server counters decreased during measurement\n";
+    if (baseline && !reset) {
+      const auto& base = baseline.value();
       std::cout << "server_counters_delta backpressure_drops="
                 << current.total_backpressure_drops - base.total_backpressure_drops
                 << " superseded=" << current.total_superseded - base.total_superseded
@@ -1040,17 +769,24 @@ int main(int argc, char** argv) {
                 << "\n";
     } else {
       std::cout << "server_counters_absolute backpressure_drops="
-                << current.total_backpressure_drops
+                << current.total_backpressure_drops << " superseded=" << current.total_superseded
                 << " loss_simulated_drops=" << current.total_loss_simulated_drops
                 << " resyncs_served=" << current.total_resyncs
-                << " incrementals_enqueued=" << current.total_incrementals
-                << "  (no baseline; includes pre-run history)\n";
+                << " incrementals_enqueued=" << current.total_incrementals << "\n";
     }
     std::cout << "server_incremental_rate_per_sec=" << current.incremental_rate_per_sec << "\n";
   } else {
-    std::cout << "server_counters=unavailable (remote mode without "
-                 "--server_metrics_endpoint)\n";
+    std::cout << "server_counters=unavailable\n";
   }
 
+  if (subscription_failed.load()) {
+    std::cerr << "error: server rejected a subscription\n";
+    return 2;
+  }
+  if (std::any_of(sessions.begin(), sessions.end(),
+                  [](const auto& session) { return !session->ReceivedHello(); })) {
+    std::cerr << "error: not every client received a server hello\n";
+    return 2;
+  }
   return 0;
 }

@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "common/feed_validation.h"
+#include "common/parse.h"
 #include "common/recording.h"
 #include "server/order_book.h"
 
@@ -25,14 +26,11 @@ struct CliOptions {
 };
 
 bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
-  for (int i = 1; i < argc; ++i) {
-    const std::string arg = argv[i];
+  mdd::common::Arguments args(argc, argv, error);
+  std::string arg;
+  while (args.Next(arg)) {
     if (arg == "--record_path") {
-      if (i + 1 >= argc) {
-        if (error != nullptr) *error = "missing value for --record_path";
-        return false;
-      }
-      options->record_path = argv[++i];
+      if (!args.Read(options->record_path)) return false;
     } else if (arg == "--strict") {
       options->strict = true;
     } else {
@@ -129,6 +127,11 @@ int main(int argc, char** argv) {
         }
       }
       state.book.Replace(bids, asks);
+      if (!mdd::common::MatchesCheckpoint(state.book, snapshot)) {
+        std::cerr << "snapshot checksum mismatch for " << snapshot.instrument_id()
+                  << " at sequence " << snapshot.snapshot_seq() << "\n";
+        ++total_apply_errors;
+      }
       state.has_seq = true;
       state.last_seq = snapshot.snapshot_seq();
       state.snapshots++;
@@ -159,8 +162,13 @@ int main(int argc, char** argv) {
         total_apply_errors++;
         std::cerr << "apply error for instrument=" << incremental.instrument_id()
                   << " message=" << apply_error << "\n";
+        continue;
       }
-
+      if (!mdd::common::MatchesCheckpoint(state.book, incremental)) {
+        std::cerr << "incremental checksum mismatch for " << incremental.instrument_id()
+                  << " at sequence " << incremental.seq() << "\n";
+        ++total_apply_errors;
+      }
       state.has_seq = true;
       state.last_seq = incremental.seq();
       state.incrementals++;
@@ -168,9 +176,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  // Container integrity and replay workload validity are intentionally distinct:
-  // a cleanly closed zero-event MDD2 recording verifies at the container layer,
-  // while mdd_replay requires at least one recorded market event to replay.
+  // A valid empty container has no replayable market events.
   if (reader.Failed() || total_events == 0) {
     std::cerr << "error: empty, corrupt or truncated recording after " << total_events
               << " complete events\n";
@@ -182,10 +188,7 @@ int main(int argc, char** argv) {
     if (options.strict) return 2;
   }
 
-  // Final-state integrity: every replayed book must contain only positive
-  // sizes and, since the simulator never publishes crossed books, be
-  // uncrossed. Crossed books are reported separately because a config with
-  // allow_crossed_books could legitimately record them.
+  // Crossing is diagnostic because the source may allow crossed books.
   uint64_t invalid_books = 0;
   uint64_t crossed_books = 0;
   for (const auto& [instrument, state] : states) {

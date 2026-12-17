@@ -145,6 +145,13 @@ int TestJsonLoading() {
   CHECK(!mdd::common::LoadConfigFromJson(bad_path.string(), &config, &error));
   CHECK(!error.empty());
 
+  {
+    std::ofstream out(bad_path);
+    out << R"({"instruments":[{"instrumentId":"X","publishDepth":1,"basePrice":100,)"
+        << R"("tickSize":1,"updatesPerSecc":0}]})";
+  }
+  CHECK(!mdd::common::LoadConfigFromJson(bad_path.string(), &config, &error));
+
   CHECK(!mdd::common::LoadConfigFromJson((dir / "mdd_missing.json").string(), &config, &error));
 
   std::filesystem::remove(good_path);

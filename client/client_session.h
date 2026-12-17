@@ -84,7 +84,6 @@ class ClientSession {
   ReadProgress Progress(const std::string& id) const;
   uint64_t ReceiptsWritten() const { return receipts_written_.load(); }
 
-  // Must be called before Start(); callbacks run on the read thread.
   void SetCallbacks(ClientSessionCallbacks callbacks);
 
   std::optional<InstrumentState> GetInstrumentState(const std::string& instrument_id) const;
@@ -127,7 +126,7 @@ class ClientSession {
   std::shared_ptr<grpc::Channel> channel_;
   std::unique_ptr<mdd::MarketDataService::Stub> stub_;
 
-  ClientSessionCallbacks callbacks_;  // written before Start(), read-only after
+  ClientSessionCallbacks callbacks_;
 
   std::atomic<bool> received_hello_{false};
   std::atomic<bool> stop_{false};

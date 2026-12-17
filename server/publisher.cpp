@@ -24,8 +24,6 @@ ClientConnection::ClientConnection(const std::string& client_id,
       stream_(stream),
       per_instrument_queue_limit_(per_instrument_queue_limit) {}
 
-const std::string& ClientConnection::ClientId() const { return client_id_; }
-
 void ClientConnection::EnableConflation() {
   std::lock_guard lock(mu_);
   conflate_ = true;

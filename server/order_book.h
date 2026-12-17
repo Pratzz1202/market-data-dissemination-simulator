@@ -39,6 +39,7 @@ class OrderBook {
   std::optional<int64_t> BestBid() const;
   std::optional<int64_t> BestAsk() const;
 
+  uint32_t Checksum(uint32_t depth) const;
   bool IsCrossed() const;
   bool Validate(bool allow_crossed_books) const;
 

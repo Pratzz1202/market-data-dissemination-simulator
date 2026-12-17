@@ -120,9 +120,7 @@ bool LoadConfigFromJson(const std::string& path, mdd::InstrumentsConfig* config,
   std::ostringstream buffer;
   buffer << input.rdbuf();
 
-  google::protobuf::util::JsonParseOptions options;
-  options.ignore_unknown_fields = true;
-  const auto status = google::protobuf::util::JsonStringToMessage(buffer.str(), config, options);
+  const auto status = google::protobuf::util::JsonStringToMessage(buffer.str(), config);
   if (!status.ok()) {
     if (error != nullptr) {
       *error = "json parse failure: " + std::string(status.message());

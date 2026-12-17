@@ -36,14 +36,10 @@ class MetricsRegistry {
   void IncrementBackpressureDrops(uint64_t v = 1);
   void IncrementLossSimulatedDrops(uint64_t v = 1);
 
-  // Client lag is sampled through this provider at scrape time only, so the
-  // publish hot path never touches registry state beyond atomic counters.
-  // Pass nullptr to detach (the provider's owner must do so before dying).
+  // Sample lag only at scrape time. Detach before destroying the provider.
   void SetClientLagProvider(ClientLagProvider provider);
 
-  // The incremental rate is derived from counter deltas between Snapshot()
-  // calls spaced at least 100ms apart (shorter windows reuse the previous value,
-  // starting at 0 until the first 100ms window elapses).
+  // Rate estimates use at least 100 ms between samples.
   MetricsSnapshot Snapshot() const;
   std::string ToPrometheusText() const;
 

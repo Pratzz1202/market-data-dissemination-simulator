@@ -4,11 +4,6 @@
 
 namespace mdd::client {
 namespace {
-template <class Msg>
-bool Verified(const OrderBookView& book, const Msg& msg) {
-  if (!msg.checksum_depth()) return !msg.has_book_crc32c();
-  return msg.has_book_crc32c() && book.Checksum(msg.checksum_depth()) == msg.book_crc32c();
-}
 ApplyResult Mismatch(InstrumentState& state) {
   state.book.Clear();
   state.has_seq = false;
@@ -46,7 +41,7 @@ bool ApplyEngine::OnSnapshot(const mdd::Snapshot& snapshot, bool* mismatch) {
   if (snapshot.snapshot_seq() < state.last_seq) return false;
   OrderBookView next;
   next.ApplySnapshot(snapshot);
-  if (!Verified(next, snapshot)) {
+  if (!common::MatchesCheckpoint(next, snapshot)) {
     if (mismatch) *mismatch = true;
     return false;
   }
@@ -118,7 +113,7 @@ ApplyResult ApplyEngine::OnIncremental(const mdd::Incremental& incremental, bool
     return result;
   }
 
-  if (!Verified(state.book, incremental)) return Mismatch(state);
+  if (!common::MatchesCheckpoint(state.book, incremental)) return Mismatch(state);
   state.last_seq = incremental.seq();
   result.decision = ApplyDecision::kApplied;
   result.reason = "APPLIED";
@@ -132,7 +127,7 @@ ApplyResult ApplyEngine::OnWatermark(const mdd::Watermark& watermark) {
   if (it == states_.end() || !it->second.subscribed || it->second.resync_inflight) return {};
   auto& state = it->second;
   if (state.has_seq && watermark.seq() == state.last_seq) {
-    if (!Verified(state.book, watermark)) return Mismatch(state);
+    if (!common::MatchesCheckpoint(state.book, watermark)) return Mismatch(state);
     if (watermark.has_book_crc32c())
       return {ApplyDecision::kApplied, "VERIFIED", state.last_seq, 0, state.last_seq};
   }

@@ -30,14 +30,11 @@ jobs:
       - name: Build
         run: cmake --build build -j
 
-      # Runs after Build: the protoc-generated headers in build/generated/
-      # must exist or clang-tidy's broken-AST error recovery produces phantom
-      # findings (e.g. bugprone-branch-clone on non-identical branches).
-      # Enforced: .clang-tidy sets WarningsAsErrors '*', so violations fail CI.
+      # Build first so clang-tidy sees the generated protobuf headers.
       - name: clang-tidy check
         run: |
-          clang-tidy -p build --quiet \
-            server/*.cpp client/*.cpp common/*.cpp tools/*.cpp tests/*.cpp
+          printf '%s\0' server/*.cpp client/*.cpp common/*.cpp tools/*.cpp tests/*.cpp |
+            xargs -0 -P 2 -n 1 clang-tidy -p build --quiet
 
       - name: Test
         run: ctest --test-dir build --output-on-failure
@@ -83,6 +80,11 @@ jobs:
           curl --retry 5 --retry-connrefused --fail http://127.0.0.1:18081/readyz
           ./build/mdd_client --no_reconnect --host 127.0.0.1:50052 --subscribe BTC-USD \
             --duration_sec 1 --quiet
+          rc=0
+          timeout 5 ./build/mdd_client --no_reconnect --host 127.0.0.1:50052 \
+            --subscribe UNKNOWN --quiet 2> unknown.txt || rc=$?
+          test "$rc" -eq 2
+          grep -q UNKNOWN_INSTRUMENT unknown.txt
           ./build/mdd_loadtest --host 127.0.0.1:50052 --instrument BTC-USD \
             --clients 2 --server_metrics_endpoint http://127.0.0.1:18081/metrics \
             --stall_timeout_ms 1000 --duration_sec 2 > remote.txt
@@ -91,7 +93,7 @@ jobs:
 
       - name: Record/replay smoke
         run: |
-          ./build/mdd_server --config ./instruments.json --record_path /tmp/ci.record &
+          ./build/mdd_server --config docs/bench_configs/burst_checked.json --record_path /tmp/ci.record &
           SERVER_PID=$!
           sleep 3
           kill -TERM "$SERVER_PID"
@@ -103,8 +105,6 @@ jobs:
             exit 1
           fi
 
-  # macOS builds against Homebrew's protobuf/gRPC package configs — the exact
-  # setup that a Linux-only pipeline once let rot into an unlinkable state.
   build-test-macos:
     runs-on: macos-latest
     steps:

@@ -36,59 +36,27 @@ struct CliOptions {
 };
 
 bool ParseArgs(int argc, char** argv, CliOptions* options, std::string* error) {
-  for (int i = 1; i < argc; ++i) {
-    const std::string arg = argv[i];
-    auto require_value = [&](const std::string& flag) -> const char* {
-      if (i + 1 >= argc) {
-        if (error != nullptr) {
-          *error = "missing value for " + flag;
-        }
-        return nullptr;
-      }
-      return argv[++i];
-    };
-    auto require_number = [&](auto* out) {
-      const char* value = require_value(arg);
-      if (value == nullptr) {
-        return false;
-      }
-      if (!mdd::common::ParseNumber(value, out)) {
-        if (error != nullptr) {
-          *error = "invalid numeric value for " + arg + ": " + value;
-        }
-        return false;
-      }
-      return true;
-    };
-
+  mdd::common::Arguments args(argc, argv, error);
+  std::string arg;
+  while (args.Next(arg)) {
     if (arg == "--config") {
-      const char* value = require_value(arg);
-      if (value == nullptr) return false;
-      options->config_path = value;
+      if (!args.Read(options->config_path)) return false;
     } else if (arg == "--address") {
-      const char* value = require_value(arg);
-      if (value == nullptr) return false;
-      options->address = value;
+      if (!args.Read(options->address)) return false;
     } else if (arg == "--seed") {
-      if (!require_number(&options->seed)) return false;
+      if (!args.Read(options->seed)) return false;
     } else if (arg == "--queue_limit_per_instrument") {
-      if (!require_number(&options->queue_limit_per_instrument)) return false;
+      if (!args.Read(options->queue_limit_per_instrument)) return false;
     } else if (arg == "--drop_every_n") {
-      if (!require_number(&options->drop_every_n)) return false;
+      if (!args.Read(options->drop_every_n)) return false;
     } else if (arg == "--health_port") {
-      if (!require_number(&options->health_port)) return false;
+      if (!args.Read(options->health_port)) return false;
     } else if (arg == "--record_path") {
-      const char* value = require_value(arg);
-      if (value == nullptr) return false;
-      options->record_path = value;
+      if (!args.Read(options->record_path)) return false;
     } else if (arg == "--server_build_id") {
-      const char* value = require_value(arg);
-      if (value == nullptr) return false;
-      options->server_build_id = value;
+      if (!args.Read(options->server_build_id)) return false;
     } else if (arg == "--log_level") {
-      const char* value = require_value(arg);
-      if (value == nullptr) return false;
-      options->log_level = value;
+      if (!args.Read(options->log_level)) return false;
       if (options->log_level != "info" && options->log_level != "debug") {
         if (error != nullptr) {
           *error = "--log_level must be info or debug";

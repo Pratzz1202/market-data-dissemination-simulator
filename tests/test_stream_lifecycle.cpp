@@ -183,7 +183,6 @@ class ImmediateDisconnectPeer final : public mdd::MarketDataService::Service {
 };
 
 int ExerciseInvalidSnapshotLimitAndFastStop() {
-  // 1. Recovery after single bad connection + UINT32_MAX no-overflow guard.
   BadSnapshotPeer peer;
   grpc::ServerBuilder builder;
   builder.RegisterService(&peer);
@@ -212,7 +211,7 @@ int ExerciseInvalidSnapshotLimitAndFastStop() {
   CHECK(limit_errors == 1);
   CHECK(peer.resyncs == 2);
 
-  // 2. Callback-triggered Stop() inside on_error must not deadlock on thread::join.
+  // Stop from the reader callback must leave joining to the owner.
   peer.always_bad = true;
   peer.connections = 0;
   peer.resyncs = 0;
@@ -232,7 +231,6 @@ int ExerciseInvalidSnapshotLimitAndFastStop() {
   callback_stop_client.Stop();
   CHECK(peer.connections == 1);
 
-  // 3. Persistently broken peer trips PERSISTENT_INVALID_SNAPSHOT and halts reconnects.
   peer.connections = 0;
   peer.resyncs = 0;
   options.max_invalid_snapshot_reconnects = 2;
@@ -255,7 +253,6 @@ int ExerciseInvalidSnapshotLimitAndFastStop() {
   CHECK(peer.resyncs == 4);
   server->Shutdown();
 
-  // 4. Deterministic proof that Stop() interrupts reconnect_delay_ms after disconnect.
   ImmediateDisconnectPeer disconnect_peer;
   grpc::ServerBuilder disconnect_builder;
   disconnect_builder.RegisterService(&disconnect_peer);
@@ -273,8 +270,6 @@ int ExerciseInvalidSnapshotLimitAndFastStop() {
   backoff_client.SetCallbacks(std::move(backoff_cb));
   backoff_client.Start();
   CHECK(Wait([&] { return disconnects >= 1; }));
-  // Waiting 50ms proves the loop stayed paused in the 5000ms reconnect backoff
-  // (a tight retry would already have bumped connections > 1).
   std::this_thread::sleep_for(50ms);
   CHECK(disconnect_peer.connections == 1);
   const auto stop_begin = std::chrono::steady_clock::now();
@@ -286,7 +281,6 @@ int ExerciseInvalidSnapshotLimitAndFastStop() {
   CHECK(disconnect_peer.connections == 1);
   CHECK(stop_ms < 1000);
 
-  // 5. Stop() interrupts artificial incremental_processing_delay_ms too.
   class OneDeltaPeer final : public mdd::MarketDataService::Service {
    public:
     grpc::Status Stream(grpc::ServerContext*,
@@ -339,7 +333,7 @@ int ExerciseInvalidSnapshotLimitAndFastStop() {
   delta_server->Shutdown();
   CHECK(delay_stop_ms < 1000);
 
-  // 6. UINT32_MAX retry budget saturates cleanly without unsigned wraparound.
+  // The largest retry budget must allow multiple resyncs.
   BadSnapshotPeer max_peer;
   max_peer.always_bad = true;
   grpc::ServerBuilder max_builder;
@@ -367,8 +361,7 @@ int ExerciseInvalidSnapshotLimitAndFastStop() {
   max_server->Shutdown();
   CHECK(max_limit_errors == 0);
 
-  // 7. Disconnecting before recovery finishes counts each unresolved connection once
-  // toward max_invalid_snapshot_reconnects instead of bypassing the limit.
+  // Count a disconnect during recovery once, even with retries remaining.
   class DisconnectBeforeRecoveryPeer final : public mdd::MarketDataService::Service {
    public:
     std::atomic<int> connections{0};
@@ -424,7 +417,7 @@ int ExerciseInvalidSnapshotLimitAndFastStop() {
   CHECK(disconnect_resync_peer.connections == 2);
   CHECK(disconnect_resync_peer.resyncs == 2);
 
-  // 8. Crossing UINT32_MAX - 1 -> UINT32_MAX -> UINT32_MAX + 1 enforces the configured budget.
+  // Inject a counter just below the limit to exercise the first excess retry.
   BadSnapshotPeer boundary_peer;
   boundary_peer.always_bad = true;
   grpc::ServerBuilder boundary_builder;

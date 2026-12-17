@@ -86,14 +86,4 @@ bool ExpandSyntheticInstruments(uint32_t synthetic_instruments, RuntimeConfig* c
   return true;
 }
 
-std::unordered_map<std::string, InstrumentRuntimeConfig> BuildInstrumentIndex(
-    const RuntimeConfig& config) {
-  std::unordered_map<std::string, InstrumentRuntimeConfig> index;
-  index.reserve(config.instruments.size());
-  for (const auto& instrument : config.instruments) {
-    index[instrument.instrument_id] = instrument;
-  }
-  return index;
-}
-
 }  // namespace mdd::server

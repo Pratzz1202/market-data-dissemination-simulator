@@ -6,6 +6,12 @@
 
 namespace mdd::common {
 
+template <class Book, class Message>
+bool MatchesCheckpoint(const Book& book, const Message& msg) {
+  if (!msg.checksum_depth()) return !msg.has_book_crc32c();
+  return msg.has_book_crc32c() && book.Checksum(msg.checksum_depth()) == msg.book_crc32c();
+}
+
 inline bool Follows(const mdd::Incremental& message, uint64_t last_seq,
                     bool allow_conflation = false) {
   return message.prev_seq() == last_seq && message.seq() > last_seq &&

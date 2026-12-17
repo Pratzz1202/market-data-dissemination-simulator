@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "common/crc32c.h"
+
 namespace mdd::server {
 
 namespace {
@@ -115,6 +117,10 @@ std::optional<int64_t> OrderBook::BestAsk() const {
     return std::nullopt;
   }
   return asks_.begin()->first;
+}
+
+uint32_t OrderBook::Checksum(uint32_t depth) const {
+  return common::BookChecksum(bids_, asks_, depth);
 }
 
 bool OrderBook::IsCrossed() const {

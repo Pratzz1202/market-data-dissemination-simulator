@@ -5,7 +5,6 @@
 #include <limits>
 #include <stdexcept>
 
-#include "common/crc32c.h"
 #include "common/logging.h"
 #include "common/progress.h"
 #include "common/schedule.h"
@@ -52,7 +51,7 @@ Simulator::Simulator(RuntimeConfig config, uint64_t seed) : config_(std::move(co
     }
     if (!common::Schedule::Valid(cfg.updates_per_sec, cfg.burst_multiplier, cfg.burst_period_ms,
                                  cfg.burst_duty_ppm) ||
-        (!cfg.checksum_every_n != !cfg.checksum_depth))
+        ((cfg.checksum_every_n == 0) != (cfg.checksum_depth == 0)))
       throw std::invalid_argument("invalid schedule or checksum configuration");
     state.config = cfg;
     state.mid_price = cfg.base_price;
@@ -238,8 +237,7 @@ mdd::Incremental Simulator::GenerateIncremental(const std::string& instrument_id
   *incremental.add_updates() = ToProto(update);
   if (state.config.checksum_every_n && state.seq % state.config.checksum_every_n == 0) {
     incremental.set_checksum_depth(state.config.checksum_depth);
-    incremental.set_book_crc32c(
-        common::BookChecksum(state.book.Bids(), state.book.Asks(), state.config.checksum_depth));
+    incremental.set_book_crc32c(state.book.Checksum(state.config.checksum_depth));
   }
   return incremental;
 }
@@ -278,7 +276,7 @@ mdd::Snapshot Simulator::BuildSnapshot(const std::string& instrument_id, uint32_
     const auto depth = depth_override ? std::min(depth_override, state.config.checksum_depth)
                                       : state.config.checksum_depth;
     snapshot.set_checksum_depth(depth);
-    snapshot.set_book_crc32c(common::BookChecksum(state.book.Bids(), state.book.Asks(), depth));
+    snapshot.set_book_crc32c(state.book.Checksum(depth));
   }
   return snapshot;
 }
@@ -292,8 +290,7 @@ mdd::Watermark Simulator::BuildWatermark(const std::string& id) const {
   wm.set_seq(state->seq);
   if (state->config.checksum_depth) {
     wm.set_checksum_depth(state->config.checksum_depth);
-    wm.set_book_crc32c(
-        common::BookChecksum(state->book.Bids(), state->book.Asks(), wm.checksum_depth()));
+    wm.set_book_crc32c(state->book.Checksum(wm.checksum_depth()));
   }
   return wm;
 }

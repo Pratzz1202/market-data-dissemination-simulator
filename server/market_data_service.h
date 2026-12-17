@@ -44,7 +44,6 @@ class MarketDataServiceImpl final : public mdd::MarketDataService::Service {
   common::Progress Inspect(const std::string& client, const std::string& id, uint64_t last_rx,
                            uint64_t callback_since) const;
   const PayloadCounters& Payload() const { return payload_; }
-  uint64_t CurrentSeq(const std::string& id) const { return simulator_.CurrentSeq(id); }
 
   grpc::Status Stream(grpc::ServerContext* context,
                       grpc::ServerReaderWriter<mdd::ServerMsg, mdd::ClientMsg>* stream) override;
@@ -65,10 +64,7 @@ class MarketDataServiceImpl final : public mdd::MarketDataService::Service {
   Publisher publisher_;
   common::Recorder recorder_;
 
-  // Serializes snapshot delivery against incremental fan-out per instrument.
-  // Without it a subscribe/resync snapshot built at seq S can race a
-  // concurrently generated incremental S+1: the reset enqueue wipes it from
-  // the queue and the client immediately gap-detects at S+2.
+  // Keep a baseline at S from replacing an already queued update at S+1.
   std::unordered_map<std::string, std::mutex> publish_mu_;
 
   std::unordered_map<std::string, std::atomic<uint64_t>> last_tick_;

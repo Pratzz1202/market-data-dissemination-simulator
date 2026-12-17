@@ -26,12 +26,10 @@ class Simulator {
   mdd::Incremental GenerateIncremental(const std::string& instrument_id,
                                        uint64_t due_steady_ns = 0);
 
-  // depth_override == 0 publishes the full book. Protocol snapshots must
-  // cover every level the incremental stream can touch: a truncated snapshot
-  // plus full-book incrementals silently desyncs clients the moment a remove
-  // uncovers a level the snapshot never carried (sequence numbers stay valid,
-  // so no resync ever fires). Non-zero depth is for display/tooling only.
   mdd::Watermark BuildWatermark(const std::string& instrument_id) const;
+
+  // Stream full depth so a removal cannot expose an unreported level.
+  // A nonzero override is for display only.
   mdd::Snapshot BuildSnapshot(const std::string& instrument_id, uint32_t depth_override = 0,
                               bool is_reset = false, const std::string& reason = "") const;
 
@@ -44,8 +42,6 @@ class Simulator {
     uint64_t seq = 0;
     int64_t mid_price = 0;
     mutable std::mt19937_64 rng;
-    // Instruments are independent; a single simulator-wide mutex would
-    // serialize every instrument thread through one hot lock.
     mutable std::mutex mu;
   };
 
